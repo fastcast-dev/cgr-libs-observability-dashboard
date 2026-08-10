@@ -1,0 +1,14 @@
+{
+  "name": "cgr-libs-dashboard",
+  "version": "1.0.0",
+  "description": "Chainguard Libraries status dashboard: availability, cooldown, and block status for npm / Maven / PyPI packages",
+  "type": "module",
+  "license": "Apache-2.0",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js"
+  }
+}

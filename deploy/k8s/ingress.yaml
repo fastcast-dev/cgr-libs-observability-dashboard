@@ -1,0 +1,21 @@
+# Optional — expose the dashboard on your internal domain. The app has no
+# built-in login: control access here (internal ingress class, IAP, VPN, etc).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: cgr-dashboard
+  namespace: cgr-dashboard
+  # annotations:
+  #   kubernetes.io/ingress.class: nginx-internal
+spec:
+  rules:
+    - host: cgr-dashboard.internal.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: cgr-dashboard
+                port:
+                  name: http

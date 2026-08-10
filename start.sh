@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 set -e
 
-BUN="${HOME}/.bun/bin/bun"
-
-if [ ! -f "$BUN" ]; then
-  echo "Bun not found at $BUN"
-  echo "Install it: curl -fsSL https://bun.sh/install | bash"
+if ! command -v node >/dev/null 2>&1; then
+  echo "Node.js (>=20) is required: https://nodejs.org"
   exit 1
 fi
 
-echo "Starting package-browser at http://localhost:3000"
-"$BUN" server.js
+echo "Starting Chainguard Libraries dashboard at http://localhost:${PORT:-3000}"
+exec node server.js

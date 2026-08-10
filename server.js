@@ -1,1102 +1,1080 @@
-// Run with: ~/.bun/bin/bun server.js
-import { createPublicKey, verify as cryptoVerify, X509Certificate } from 'crypto';
-import { Database } from 'bun:sqlite';
+// Chainguard Libraries status dashboard — server.
+//
+// Zero-dependency Node.js (>=20). Serves the SPA (index.html) and proxies all
+// Chainguard + public-registry calls server-side so browsers inside firewalled
+// networks never need direct egress or credentials.
+//
+// Auth model (no user credentials anywhere):
+//   console-api  → Bearer token, minted via OIDC STS exchange from the pod's
+//                  projected service-account token (or env/chainctl in dev).
+//   libraries.cgr.dev → HTTP Basic where username = assumable identity UIDP and
+//                  password = an OIDC identity token with aud issuer.enforce.dev
+//                  (the projected SA token in-cluster, or a pull token in dev);
+//                  the registry performs the STS exchange itself.
+//
+// Run locally: see README "Development" (chainctl login + a pull token).
+
+import http from 'node:http';
+import { readFile, stat } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { hostname } from 'node:os';
+
+// ── Config ────────────────────────────────────────────────────────────────────
+
+const PORT = Number(process.env.PORT) || 3000;
+const CONSOLE_API = process.env.CHAINGUARD_API || 'https://console-api.enforce.dev';
+const ISSUER = process.env.CHAINGUARD_ISSUER || 'https://issuer.enforce.dev';
+const LIBRARIES = process.env.CHAINGUARD_LIBRARIES || 'https://libraries.cgr.dev';
+
+const CHAINGUARD_ORG = process.env.CHAINGUARD_ORG || '';            // org name or UIDP
+const CHAINGUARD_IDENTITY = process.env.CHAINGUARD_IDENTITY || '';  // assumable identity UIDP
+const SA_TOKEN_PATH = process.env.SA_TOKEN_PATH || '/var/run/secrets/chainguard/token';
+
+// Dev fallbacks (never set these in-cluster):
+const ENV_PLATFORM_TOKEN = process.env.PLATFORM_API_TOKEN || '';
+const ENV_PULL_USER = process.env.CGR_PULL_USER || '';
+const ENV_PULL_TOKEN = process.env.CGR_PULL_TOKEN || '';
+const USE_CHAINCTL = process.env.USE_CHAINCTL === '1';
+
+function parseDuration(s, fallbackMs) {
+  const m = /^(\d+)(ms|s|m|h)?$/.exec((s || '').trim());
+  if (!m) return fallbackMs;
+  const mult = { ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2] || 's'];
+  return Number(m[1]) * mult;
+}
+const SYNC_INTERVAL = parseDuration(process.env.BLOCKLIST_SYNC_INTERVAL, 10 * 60000);
+const FULL_RESYNC_INTERVAL = parseDuration(process.env.BLOCKLIST_FULL_RESYNC_INTERVAL, 24 * 3600000);
+
+const UPSTREAM_TIMEOUT = 10000;
 const htmlPath = new URL('./index.html', import.meta.url);
+const POD_NAME = process.env.HOSTNAME || hostname();
 
-// ── Malware cache (SQLite) ────────────────────────────────────────────────────
-const DB_PATH = process.env.MALWARE_DB_PATH || './malware.db';
-const db = new Database(DB_PATH);
-db.exec('PRAGMA journal_mode = WAL');
-db.exec(`
-  CREATE TABLE IF NOT EXISTS malware (
-    package_name TEXT NOT NULL,
-    version     TEXT,
-    scope       TEXT,
-    malid       TEXT,
-    source      TEXT,
-    blocked_at  TEXT NOT NULL,
-    ecosystem   TEXT NOT NULL,
-    reason_json TEXT,
-    description TEXT,
-    PRIMARY KEY (ecosystem, package_name, version, malid, blocked_at)
-  );
-  CREATE INDEX IF NOT EXISTS idx_malware_blocked_at ON malware(blocked_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_malware_package    ON malware(package_name);
-  CREATE TABLE IF NOT EXISTS sync_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT
-  );
-  CREATE TABLE IF NOT EXISTS sync_windows (
-    ecosystem    TEXT NOT NULL,
-    window_start TEXT NOT NULL,
-    window_end   TEXT NOT NULL,
-    synced_at    TEXT NOT NULL,
-    PRIMARY KEY (ecosystem, window_start)
-  );
-`);
+// Client eco param → blocklist ecosystem value (as stored by the API).
+const ECO_DB = { npm: 'npm', maven: 'Maven', pypi: 'PyPI' };
+// Blocklist ecosystem value → policy ecosystem enum.
+const ECO_POLICY = { npm: 'JAVASCRIPT', PyPI: 'PYTHON', Maven: 'JAVA' };
+const POLICY_TO_DB = { JAVASCRIPT: 'npm', PYTHON: 'PyPI', JAVA: 'Maven' };
 
-// Migration: add published_at column if not present
-{
-  const hasPubCol = db.prepare(`SELECT 1 FROM pragma_table_info('malware') WHERE name='published_at'`).get();
-  if (!hasPubCol) {
-    db.exec(`
-      ALTER TABLE malware ADD COLUMN published_at TEXT;
-      CREATE INDEX IF NOT EXISTS idx_malware_published ON malware(published_at);
-    `);
-  }
+// ── Logging ───────────────────────────────────────────────────────────────────
+
+function log(level, msg, fields) {
+  const line = { ts: new Date().toISOString(), level, msg, ...(fields || {}) };
+  (level === 'error' ? console.error : console.log)(JSON.stringify(line));
 }
 
-// Ensure compound indexes for common TDD query patterns
-db.exec(`
-  CREATE INDEX IF NOT EXISTS idx_malware_eco_pub   ON malware(ecosystem, published_at);
-  CREATE INDEX IF NOT EXISTS idx_malware_src_pub   ON malware(source, published_at);
-  CREATE INDEX IF NOT EXISTS idx_malware_eco_blk   ON malware(ecosystem, blocked_at DESC);
-`);
+// ── Token manager ─────────────────────────────────────────────────────────────
 
-const insertMalware = db.prepare(`
-  INSERT INTO malware
-    (package_name, version, scope, malid, source, blocked_at, ecosystem, reason_json, description)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  ON CONFLICT(ecosystem, package_name, version, malid, blocked_at) DO UPDATE SET
-    scope        = excluded.scope,
-    source       = excluded.source,
-    reason_json  = excluded.reason_json,
-    description  = excluded.description
-`);
-
-// ── Malware enrichment (publish-date fetch from registries) ──────────────────
-const enrichState = { running: false, done: 0, total: 0, failed: 0, error: null, startedAt: null, finishedAt: null };
-
-async function fetchNpmTimestamps(packageName) {
-  const res = await fetch(`https://registry.npmjs.org/${packageName}`);
-  if (!res.ok) return null;
-  const data = await res.json();
-  const time = data.time || {};
-  const skip = new Set(['created', 'modified', 'unpublished']);
-  const out = {};
-  for (const [k, v] of Object.entries(time)) {
-    if (!skip.has(k)) out[k] = v;
-  }
-  out[''] = time.created || null; // for package-wide blocks
-  return out;
-}
-
-async function fetchPypiTimestamps(packageName) {
-  const res = await fetch(`https://pypi.org/pypi/${encodeURIComponent(packageName)}/json`);
-  if (!res.ok) return null;
-  const data = await res.json();
-  const releases = data.releases || {};
-  const out = {};
-  for (const [ver, files] of Object.entries(releases)) {
-    const uploadTime = files?.[0]?.upload_time;
-    if (uploadTime) out[ver] = uploadTime.endsWith('Z') ? uploadTime : uploadTime + 'Z';
-  }
-  const firstDate = Object.values(out).sort()[0] || null;
-  out[''] = firstDate;
-  return out;
-}
-
-async function fetchMavenTimestamps(packageName) {
-  const slashIdx = packageName.indexOf('/');
-  if (slashIdx < 0) return null;
-  const group = packageName.slice(0, slashIdx);
-  const artifact = packageName.slice(slashIdx + 1);
-  const q = encodeURIComponent(`g:${group} AND a:${artifact}`);
-  const res = await fetch(`https://search.maven.org/solrsearch/select?q=${q}&core=gav&rows=200&sort=timestamp+asc&wt=json`);
-  if (!res.ok) return null;
-  const data = await res.json();
-  const docs = data.response?.docs || [];
-  const out = {};
-  for (const doc of docs) {
-    if (doc.v && doc.timestamp) out[doc.v] = new Date(doc.timestamp).toISOString();
-  }
-  const times = Object.values(out).sort();
-  out[''] = times[0] || null;
-  return out;
-}
-
-async function runMalwareEnrich() {
-  if (enrichState.running) throw new Error('Enrichment already in progress');
-  enrichState.running = true;
-  enrichState.done = 0;
-  enrichState.total = 0;
-  enrichState.failed = 0;
-  enrichState.error = null;
-  enrichState.startedAt = new Date().toISOString();
-  enrichState.finishedAt = null;
-
-  try {
-    const pending = db.prepare(`
-      SELECT ecosystem, package_name FROM malware
-      WHERE published_at IS NULL
-      GROUP BY ecosystem, package_name
-      ORDER BY MAX(blocked_at) DESC
-    `).all();
-    enrichState.total = pending.length;
-
-    const updateStmt = db.prepare(`UPDATE malware SET published_at = ? WHERE ecosystem = ? AND package_name = ? AND version = ?`);
-
-    const BATCH = 50;
-    const FETCH_TIMEOUT = 8000;
-    const withTimeout = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), FETCH_TIMEOUT))]);
-
-    for (let i = 0; i < pending.length; i += BATCH) {
-      const batch = pending.slice(i, i + BATCH);
-      await Promise.allSettled(batch.map(async ({ ecosystem, package_name }) => {
-        try {
-          let timeMap;
-          if (ecosystem === 'npm')        timeMap = await withTimeout(fetchNpmTimestamps(package_name));
-          else if (ecosystem === 'PyPI')  timeMap = await withTimeout(fetchPypiTimestamps(package_name));
-          else                            timeMap = await withTimeout(fetchMavenTimestamps(package_name));
-
-          const versions = db.prepare(
-            `SELECT version FROM malware WHERE ecosystem = ? AND package_name = ? AND published_at IS NULL`
-          ).all(ecosystem, package_name);
-
-          db.transaction(() => {
-            for (const { version } of versions) {
-              updateStmt.run(timeMap?.[version] ?? 'NOT_FOUND', ecosystem, package_name, version);
-            }
-          })();
-        } catch {
-          db.prepare(`UPDATE malware SET published_at = 'ERROR' WHERE ecosystem = ? AND package_name = ? AND published_at IS NULL`)
-            .run(ecosystem, package_name);
-          enrichState.failed++;
-        }
-        enrichState.done++;
-      }));
-      await new Promise(r => setTimeout(r, 0));
-    }
-  } catch (err) {
-    enrichState.error = err.message;
-    throw err;
-  } finally {
-    enrichState.running = false;
-    enrichState.finishedAt = new Date().toISOString();
-  }
-}
-
-// ── Platform API token (server-side storage + auto-refresh) ───────────────────
-
-// Platform API ecosystem values and their DB names
-const PLATFORM_ECOSYSTEMS = [
-  { apiName: 'npm',   dbName: 'npm'   },
-  { apiName: 'Maven', dbName: 'Maven' },
-  { apiName: 'PyPI',  dbName: 'PyPI'  },
-];
-
-let platformToken = process.env.PLATFORM_API_TOKEN || null;
-let platformTokenExpiry = null; // Unix timestamp (ms)
-let tokenRefreshTimer = null;
-
-// The malware blocklist API lives behind console-api; a token minted for any
-// other audience (e.g. the libraries.cgr.dev registry) is rejected with a
-// confusing HTTP 500, so we validate the aud claim up front.
-const EXPECTED_TOKEN_AUDIENCE = 'https://console-api.enforce.dev';
-
-function decodePlatformTokenPayload(token) {
+function jwtPayload(token) {
   try {
     return JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
   } catch { return null; }
 }
-
-function parsePlatformTokenExpiry(token) {
-  const payload = decodePlatformTokenPayload(token);
-  return payload?.exp ? payload.exp * 1000 : null;
+function jwtExpiryMs(token) {
+  const p = jwtPayload(token);
+  return p?.exp ? p.exp * 1000 : null;
 }
 
-// Returns the aud claim as an array (JWT aud may be a string or array), or null.
-function parsePlatformTokenAudiences(token) {
-  const aud = decodePlatformTokenPayload(token)?.aud;
-  if (!aud) return null;
-  return Array.isArray(aud) ? aud : [aud];
+async function readProjectedToken() {
+  return (await readFile(SA_TOKEN_PATH, 'utf8')).trim();
 }
 
-function tokenAudienceOk(token) {
-  const auds = parsePlatformTokenAudiences(token);
-  // If we can't read an aud claim, don't block — let the API be the judge.
-  return !auds || auds.includes(EXPECTED_TOKEN_AUDIENCE);
-}
-
-function setPlatformToken(token) {
-  platformToken = token || null;
-  platformTokenExpiry = token ? parsePlatformTokenExpiry(token) : null;
-  if (token && !tokenAudienceOk(token)) {
-    console.warn(`[platform-token] WARNING: token audience is ${JSON.stringify(parsePlatformTokenAudiences(token))}, expected ${EXPECTED_TOKEN_AUDIENCE} — malware sync will fail with HTTP 500`);
-  }
-  if (tokenRefreshTimer) { clearTimeout(tokenRefreshTimer); tokenRefreshTimer = null; }
-  if (platformTokenExpiry) scheduleTokenRefresh();
-}
-
-async function refreshPlatformTokenViaChainctl() {
-  try {
-    const proc = Bun.spawn(['chainctl', 'auth', 'token', '--audience', 'https://console-api.enforce.dev'], {
-      stdout: 'pipe', stderr: 'pipe',
+function chainctlToken(audience) {
+  return new Promise((resolve, reject) => {
+    execFile('chainctl', ['auth', 'token', '--audience', audience], { timeout: 20000 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(`chainctl: ${(stderr || err.message).trim().slice(0, 200)}`));
+      const tok = stdout.trim();
+      tok ? resolve(tok) : reject(new Error('chainctl returned an empty token'));
     });
-    const text = await new Response(proc.stdout).text();
-    const code = await proc.exited;
-    if (code !== 0) throw new Error(`chainctl exited ${code}`);
-    const token = text.trim();
-    if (!token) throw new Error('empty token');
-    setPlatformToken(token);
-    console.log('Platform token refreshed via chainctl, expires', new Date(platformTokenExpiry).toISOString());
-    return token;
-  } catch (err) {
-    console.error('chainctl token refresh failed:', err.message);
-    return null;
-  }
-}
-
-function scheduleTokenRefresh() {
-  if (!platformTokenExpiry) return;
-  const refreshAt = platformTokenExpiry - 5 * 60 * 1000; // 5 min before expiry
-  const delay = refreshAt - Date.now();
-  // If we're already past the refresh point, don't spin — wait 60s before retrying
-  tokenRefreshTimer = setTimeout(async () => {
-    await refreshPlatformTokenViaChainctl();
-  }, Math.max(60000, delay));
-}
-
-// Seed from env var on startup; if none set, try to mint via chainctl
-if (platformToken) {
-  platformTokenExpiry = parsePlatformTokenExpiry(platformToken);
-  if (platformTokenExpiry) scheduleTokenRefresh();
-} else {
-  refreshPlatformTokenViaChainctl().then(t => {
-    if (t) console.log('Platform token auto-minted via chainctl on startup');
-    else console.log('No platform token — paste one in Settings or mount chainctl config');
   });
 }
 
-// ── Malware sync ──────────────────────────────────────────────────────────────
-
-const syncState = { running: false, fetched: 0, total: 0, error: null, startedAt: null, finishedAt: null, windowsDone: 0, windowsTotal: 0, cancelled: false };
-
-function malwareStatus() {
-  const counts = db.prepare(`SELECT ecosystem, COUNT(*) AS n, MAX(blocked_at) AS latest FROM malware GROUP BY ecosystem`).all();
-  const byEco = Object.fromEntries(counts.map(r => [r.ecosystem, { total: r.n, latest: r.latest }]));
-  const total = counts.reduce((s, r) => s + r.n, 0);
-  const lastSync = db.prepare(`SELECT value FROM sync_meta WHERE key = 'last_sync_at'`).get();
-  const tokenStatus = platformToken
-    ? { set: true, expiresAt: platformTokenExpiry ? new Date(platformTokenExpiry).toISOString() : null, audienceOk: tokenAudienceOk(platformToken) }
-    : { set: false };
-  const enrichCounts = db.prepare(`
-    SELECT
-      COUNT(*) AS total,
-      COUNT(CASE WHEN published_at IS NOT NULL AND published_at NOT IN ('NOT_FOUND','ERROR') THEN 1 END) AS enriched,
-      COUNT(CASE WHEN published_at IS NULL THEN 1 END) AS pending,
-      COUNT(CASE WHEN published_at IN ('NOT_FOUND','ERROR') THEN 1 END) AS unavailable
-    FROM malware
-  `).get();
-  return { total, byEco, lastSyncAt: lastSync?.value || null, sync: { ...syncState }, platformToken: tokenStatus, enrich: { ...enrichCounts, state: { ...enrichState } } };
-}
-
-const SCOPE_NORM = { 'MALWARE_SCOPE_VERSION': 'version', 'MALWARE_SCOPE_PACKAGE': 'package', 'MALWARE_SCOPE_UNKNOWN': '' };
-function normScope(s) { return SCOPE_NORM[s] ?? s ?? ''; }
-
-function insertItems(items, ecoName) {
-  const tx = db.transaction(rows => {
-    for (const it of rows) {
-      insertMalware.run(
-        it.package_name ?? it.packageName,
-        it.version ?? '',
-        normScope(it.scope),
-        it.malid ?? '',
-        it.source ?? null,
-        it.blocked_at ?? it.blockedAt,
-        it.ecosystem || ecoName,
-        JSON.stringify(it.reason || []),
-        it.description ?? null,
-      );
-    }
+async function stsExchange(audience) {
+  const idToken = await readProjectedToken();
+  const url = `${ISSUER}/sts/exchange?aud=${encodeURIComponent(audience)}&identity=${encodeURIComponent(CHAINGUARD_IDENTITY)}`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${idToken}` },
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT),
   });
-  tx(items);
-  syncState.fetched += items.length;
+  if (!res.ok) throw new Error(`STS exchange HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
+  const data = await res.json();
+  if (!data.token) throw new Error('STS exchange returned no token');
+  return data.token;
 }
 
-async function runMalwareSync({ token, full = false }) {
-  if (syncState.running) throw new Error('Sync already in progress');
-  if (!token) throw new Error('No platform token available');
-  syncState.running = true;
-  syncState.fetched = 0;
-  syncState.total = 0;
-  syncState.error = null;
-  syncState.startedAt = new Date().toISOString();
-  syncState.finishedAt = null;
-  syncState.windowsDone = 0;
-  syncState.windowsTotal = 0;
-  syncState.cancelled = false;
-  const apiBase = 'https://console-api.enforce.dev/libraries/v1/malware/blocklist';
-  try {
-    for (const { apiName, dbName } of PLATFORM_ECOSYSTEMS) {
-      if (syncState.cancelled) break;
-      let savedPubDates = null;
-      if (full) {
-        savedPubDates = db.prepare(
-          `SELECT package_name, version, published_at FROM malware WHERE ecosystem = ? AND published_at IS NOT NULL`
-        ).all(dbName);
-        db.prepare(`DELETE FROM malware WHERE ecosystem = ?`).run(dbName);
-        db.prepare(`DELETE FROM sync_windows WHERE ecosystem = ?`).run(dbName);
-      }
+const tokenState = { token: null, expiresAt: 0, inflight: null, lastError: null };
 
-      // Build list of monthly windows from 2026-01-01 to now+1d
-      function allMonthlyWindows() {
-        const wins = [];
-        let cursor = new Date('2026-01-01T00:00:00Z');
-        const end = new Date(Date.now() + 86400000);
-        while (cursor < end) {
-          const next = new Date(cursor);
-          next.setUTCMonth(next.getUTCMonth() + 1);
-          wins.push({ since: cursor.toISOString(), until: (next > end ? end : next).toISOString() });
-          cursor = next;
-        }
-        return wins;
-      }
+// Bearer token for console-api. Sources, in order: static env token (dev),
+// STS exchange via projected SA token (production), chainctl (opt-in dev).
+async function consoleApiToken({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && tokenState.token && tokenState.expiresAt - now > 2 * 60000) return tokenState.token;
+  if (tokenState.inflight) return tokenState.inflight;
 
-      const markWindowDone = db.prepare(
-        `INSERT OR REPLACE INTO sync_windows (ecosystem, window_start, window_end, synced_at) VALUES (?, ?, ?, ?)`
-      );
-
-      let windows;
-      if (full) {
-        // Full resync: all monthly windows (already deleted rows above)
-        windows = allMonthlyWindows();
+  tokenState.inflight = (async () => {
+    try {
+      let token = null;
+      const envExp = ENV_PLATFORM_TOKEN ? jwtExpiryMs(ENV_PLATFORM_TOKEN) : null;
+      const envUsable = ENV_PLATFORM_TOKEN && !(envExp && envExp < Date.now() + 60000);
+      if (envUsable) {
+        token = ENV_PLATFORM_TOKEN;
+      } else if (CHAINGUARD_IDENTITY) {
+        token = await stsExchange(CONSOLE_API);
+      } else if (USE_CHAINCTL) {
+        token = await chainctlToken(CONSOLE_API);
+      } else if (ENV_PLATFORM_TOKEN) {
+        log('warn', 'PLATFORM_API_TOKEN is expired and no other token source is configured');
+        token = ENV_PLATFORM_TOKEN;
       } else {
-        // Delta: backfill any past months not yet marked complete, then fetch the
-        // current month + incremental delta so nothing is missed.
-        const currentMonthStart = new Date();
-        currentMonthStart.setUTCDate(1); currentMonthStart.setUTCHours(0,0,0,0);
-        const currentMonthStartISO = currentMonthStart.toISOString();
-
-        const allWins = allMonthlyWindows();
-        const completedSet = new Set(
-          db.prepare(`SELECT window_start FROM sync_windows WHERE ecosystem = ?`).all(dbName).map(r => r.window_start)
-        );
-        // Past months not yet completed = need backfill
-        const backfill = allWins.filter(w => w.since < currentMonthStartISO && !completedSet.has(w.since));
-        // Incremental delta from MAX(blocked_at) — covers current month and any new entries
-        const latest = db.prepare(`SELECT MAX(blocked_at) AS m FROM malware WHERE ecosystem = ?`).get(dbName);
-        const deltaWin = { since: latest?.m || currentMonthStartISO, until: null };
-
-        windows = [...backfill, deltaWin];
-        if (backfill.length) console.log(`[${dbName}] backfilling ${backfill.length} missing month(s): ${backfill.map(w => w.since.slice(0,7)).join(', ')}`);
+        throw new Error('no token source: set CHAINGUARD_IDENTITY (+ projected token), PLATFORM_API_TOKEN, or USE_CHAINCTL=1');
       }
-
-      syncState.windowsTotal += windows.length;
-
-      for (const window of windows) {
-        if (syncState.cancelled) break;
-        let pageToken = null;
-        while (true) {
-          if (syncState.cancelled) break;
-          const params = new URLSearchParams({ ecosystem: apiName, pageSize: '500' });
-          params.set('since', window.since);
-          if (window.until) params.set('until', window.until);
-          if (pageToken) params.set('pageToken', pageToken);
-          let res;
-          for (let attempt = 1; ; attempt++) {
-            res = await fetch(`${apiBase}?${params}`, { headers: { Authorization: `Bearer ${platformToken}` } });
-            if (res.status === 401) {
-              console.log(`Token expired mid-sync (${apiName}), attempting chainctl refresh…`);
-              const refreshed = await refreshPlatformTokenViaChainctl();
-              if (!refreshed) throw new Error(`HTTP 401 from Platform API (${apiName}) — token expired and chainctl refresh failed`);
-              res = await fetch(`${apiBase}?${params}`, { headers: { Authorization: `Bearer ${platformToken}` } });
-            }
-            if (res.ok) break;
-
-            // Non-OK: capture body + context so recurrences are diagnosable (the body is
-            // otherwise discarded, which is why past 500s left no trace to debug).
-            const bodyText = await res.text().catch(() => '<unreadable body>');
-            const reqId = res.headers.get('x-request-id') || res.headers.get('x-amzn-requestid') || res.headers.get('cf-ray') || null;
-            const ctx = `ecosystem=${apiName} since=${window.since} until=${window.until ?? '(open)'} page=${pageToken ? pageToken.slice(0, 16) + '…' : '1'}`;
-            console.error(
-              `[malware-sync] HTTP ${res.status} from Platform API — ${ctx}${reqId ? ` reqId=${reqId}` : ''}\n` +
-              `  url:  ${apiBase}?${params}\n` +
-              `  body: ${bodyText.slice(0, 1000)}`
-            );
-
-            // Transient 5xx / 429 → back off and retry a few times before failing the whole sync.
-            if ((res.status >= 500 || res.status === 429) && attempt <= 3) {
-              const backoff = 1000 * attempt;
-              console.warn(`[malware-sync] transient ${res.status}, retrying in ${backoff}ms (attempt ${attempt}/3)…`);
-              await new Promise(r => setTimeout(r, backoff));
-              continue;
-            }
-
-            let msg = `HTTP ${res.status} from Platform API (${apiName})`;
-            if (res.status === 401) {
-              const ts = platformTokenExpiry ? new Date(platformTokenExpiry).toISOString() : 'unknown';
-              msg += ` — token rejected after refresh attempt (expires ${ts})`;
-            }
-            if (bodyText && bodyText !== '<unreadable body>') msg += `: ${bodyText.slice(0, 300)}`;
-            throw new Error(msg);
-          }
-          const data = await res.json();
-          const items = data.items || [];
-          insertItems(items, dbName);
-          if (!data.nextPageToken || items.length === 0) break;
-          pageToken = data.nextPageToken;
-        }
-        // Mark past windows complete (not the open-ended delta or current month)
-        if (window.until) {
-          const windowEnd = new Date(window.until);
-          const now = new Date();
-          if (windowEnd <= now) {
-            markWindowDone.run(dbName, window.since, window.until, new Date().toISOString());
-          }
-        }
-        syncState.windowsDone++;
-      }
-
-      if (full && savedPubDates?.length) {
-        const restoreStmt = db.prepare(
-          `UPDATE malware SET published_at = ? WHERE ecosystem = ? AND package_name = ? AND version = ?`
-        );
-        db.transaction(() => {
-          for (const row of savedPubDates) restoreStmt.run(row.published_at, dbName, row.package_name, row.version);
-        })();
-      }
+      tokenState.token = token;
+      tokenState.expiresAt = jwtExpiryMs(token) || (Date.now() + 10 * 60000);
+      tokenState.lastError = null;
+      return token;
+    } catch (err) {
+      tokenState.lastError = err.message;
+      throw err;
+    } finally {
+      tokenState.inflight = null;
     }
-    db.prepare(`INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_sync_at', ?)`).run(new Date().toISOString());
-  } catch (err) {
-    syncState.error = err.message;
-    throw err;
-  } finally {
-    syncState.running = false;
-    syncState.finishedAt = new Date().toISOString();
+  })();
+  return tokenState.inflight;
+}
+
+function consoleApiTokenOk() {
+  return !!(tokenState.token && tokenState.expiresAt > Date.now());
+}
+
+// Basic credentials for libraries.cgr.dev. Username:password where password is
+// an identity token with aud issuer.enforce.dev — projected SA token in-cluster,
+// pull token in dev. The registry exchanges it itself (Basic-only realm).
+const registryCredState = { header: null, refreshAt: 0 };
+
+async function registryAuthHeader() {
+  if (ENV_PULL_USER && ENV_PULL_TOKEN) {
+    return 'Basic ' + Buffer.from(`${ENV_PULL_USER}:${ENV_PULL_TOKEN}`).toString('base64');
+  }
+  if (CHAINGUARD_IDENTITY) {
+    const now = Date.now();
+    if (registryCredState.header && now < registryCredState.refreshAt) return registryCredState.header;
+    const idToken = await readProjectedToken(); // kubelet rotates the file
+    registryCredState.header = 'Basic ' + Buffer.from(`${CHAINGUARD_IDENTITY}:${idToken}`).toString('base64');
+    registryCredState.refreshAt = now + 60000;
+    return registryCredState.header;
+  }
+  return null;
+}
+
+async function registryCredsOk() {
+  try { return !!(await registryAuthHeader()); } catch { return false; }
+}
+
+// ── Cache (in-memory, TTL + byte-capped LRU) ─────────────────────────────────
+// CacheStore interface: get(key) / set(key, value, ttlMs, sizeHint) / clear().
+// A Valkey-backed implementation can replace MemoryCache without touching
+// callers — keys are already namespaced by instance.
+
+class MemoryCache {
+  constructor({ maxBytes = 32 * 1024 * 1024, maxEntries = 500 } = {}) {
+    this.map = new Map();
+    this.bytes = 0;
+    this.maxBytes = maxBytes;
+    this.maxEntries = maxEntries;
+  }
+  get(key) {
+    const e = this.map.get(key);
+    if (!e) return undefined;
+    if (e.expiresAt < Date.now()) { this.map.delete(key); this.bytes -= e.size; return undefined; }
+    this.map.delete(key); this.map.set(key, e); // refresh LRU position
+    return e.value;
+  }
+  set(key, value, ttlMs, sizeHint) {
+    const size = sizeHint ?? (typeof value === 'string' ? value.length * 2 : 1024);
+    const old = this.map.get(key);
+    if (old) { this.map.delete(key); this.bytes -= old.size; }
+    this.map.set(key, { value, size, expiresAt: Date.now() + ttlMs });
+    this.bytes += size;
+    while ((this.bytes > this.maxBytes || this.map.size > this.maxEntries) && this.map.size > 1) {
+      const oldest = this.map.keys().next().value;
+      const ev = this.map.get(oldest);
+      this.map.delete(oldest);
+      this.bytes -= ev.size;
+    }
+  }
+  clear() { this.map.clear(); this.bytes = 0; }
+}
+
+const caches = {
+  npmMeta:  new MemoryCache({ maxBytes: 48 * 1024 * 1024, maxEntries: 150 }),
+  pypiMeta: new MemoryCache({ maxBytes: 24 * 1024 * 1024, maxEntries: 150 }),
+  cgr:      new MemoryCache({ maxBytes: 48 * 1024 * 1024, maxEntries: 200 }),
+  maven:    new MemoryCache({ maxBytes: 16 * 1024 * 1024, maxEntries: 400 }),
+  api:      new MemoryCache({ maxBytes: 16 * 1024 * 1024, maxEntries: 200 }),  // policy, blocked-packages
+  liveMal:  new MemoryCache({ maxBytes: 8 * 1024 * 1024,  maxEntries: 2000 }), // cold-start per-name checks
+};
+
+const TTL = {
+  publicMeta: 10 * 60000,
+  cgr: 2 * 60000,
+  mavenDates: 24 * 3600000,
+  policy: 5 * 60000,
+  blocked: 60000,
+  liveMal: 60000,
+  notFound: 60000,
+};
+
+// ── Upstream fetch helpers ────────────────────────────────────────────────────
+
+async function fetchUpstream(url, opts = {}) {
+  return fetch(url, { ...opts, signal: AbortSignal.timeout(opts.timeout || UPSTREAM_TIMEOUT) });
+}
+
+// console-api GET with Bearer auth; one forced token refresh + retry on 401.
+async function consoleApiGet(pathAndQuery, { timeout } = {}) {
+  let token = await consoleApiToken();
+  let res = await fetchUpstream(`${CONSOLE_API}${pathAndQuery}`, { headers: { Authorization: `Bearer ${token}` }, timeout });
+  if (res.status === 401) {
+    token = await consoleApiToken({ force: true });
+    res = await fetchUpstream(`${CONSOLE_API}${pathAndQuery}`, { headers: { Authorization: `Bearer ${token}` }, timeout });
+  }
+  return res;
+}
+
+// Paginated console-api list walk with retry on transient failures.
+async function consoleApiList(path, params, { itemsKey = 'items', maxPages = 1000, pageSize = 1000, onPage } = {}) {
+  let pageToken = '';
+  const all = [];
+  for (let page = 0; page < maxPages; page++) {
+    const q = new URLSearchParams(params);
+    q.set('page_size', String(pageSize));
+    if (pageToken) q.set('page_token', pageToken);
+    let res;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        res = await consoleApiGet(`${path}?${q}`, { timeout: 30000 });
+      } catch (err) {
+        // Network error / timeout — retry like a transient 5xx.
+        if (attempt <= 3) {
+          log('warn', 'console-api fetch error, retrying', { path, error: err.message, attempt });
+          await new Promise(r => setTimeout(r, 1000 * attempt));
+          continue;
+        }
+        throw err;
+      }
+      if (res.ok) break;
+      const body = (await res.text().catch(() => '')).slice(0, 300);
+      if ((res.status >= 500 || res.status === 429) && attempt <= 3) {
+        log('warn', 'console-api transient error, retrying', { path, status: res.status, attempt });
+        await new Promise(r => setTimeout(r, 1000 * attempt));
+        continue;
+      }
+      throw new Error(`console-api ${path} HTTP ${res.status}: ${body}`);
+    }
+    const data = await res.json();
+    const items = data[itemsKey] || [];
+    all.push(...items);
+    if (onPage) onPage(items, data);
+    pageToken = data.nextPageToken || '';
+    if (!pageToken || items.length === 0) break;
+  }
+  return all;
+}
+
+// ── Org resolution ────────────────────────────────────────────────────────────
+
+const orgState = { uidp: null, name: CHAINGUARD_ORG, error: null };
+
+async function orgUidp() {
+  if (orgState.uidp) return orgState.uidp;
+  if (!CHAINGUARD_ORG) throw new Error('CHAINGUARD_ORG is not set');
+  if (/^[0-9a-f]{40}(\/[0-9a-f]+)*$/.test(CHAINGUARD_ORG)) {
+    orgState.uidp = CHAINGUARD_ORG;
+    return orgState.uidp;
+  }
+  const res = await consoleApiGet(`/iam/v1/groups?name=${encodeURIComponent(CHAINGUARD_ORG)}`);
+  if (!res.ok) throw new Error(`org lookup HTTP ${res.status}`);
+  const data = await res.json();
+  const hit = (data.items || []).find(g => g.name === CHAINGUARD_ORG);
+  if (!hit) throw new Error(`organization "${CHAINGUARD_ORG}" not found (or identity lacks access)`);
+  orgState.uidp = hit.id;
+  log('info', 'resolved organization', { name: CHAINGUARD_ORG, uidp: hit.id });
+  return orgState.uidp;
+}
+
+// ── Blocklist mirror ──────────────────────────────────────────────────────────
+// Full malware blocklist mirrored into Maps for instant lookups and bulk checks.
+// Names → { packageWide: blockedAtISO|null, versions: Map<version, blockedAtISO> }.
+// While cold, per-name checks fall back to live package_name= API queries.
+
+const ECOSYSTEMS = ['npm', 'PyPI', 'Maven'];
+
+const mirror = {
+  data: Object.fromEntries(ECOSYSTEMS.map(e => [e, new Map()])),
+  maxBlockedAt: Object.fromEntries(ECOSYSTEMS.map(e => [e, ''])),
+  warm: Object.fromEntries(ECOSYSTEMS.map(e => [e, false])),
+  entries: 0,
+  lastSyncAt: null,
+  lastFullSyncAt: 0,
+  syncing: false,
+  lastError: null,
+  // Warmup/rebuild progress; null outside a full sync. Each replica maintains
+  // its own mirror, so this (and /readyz) is always per-pod.
+  progress: null,
+};
+
+// Block dates are stored as integer epoch-days (V8 small ints — zero heap
+// bytes per value) instead of 24-char ISO strings: at 400k+ entries and
+// ~14k/day growth the string copies were the mirror's biggest cost. They are
+// converted back to YYYY-MM-DD at the API edge (day precision is all the UI
+// shows anyway).
+const DAY_MS = 86400000;
+function epochDay(iso) {
+  const t = Date.parse(iso || '');
+  return Number.isFinite(t) ? Math.floor(t / DAY_MS) : 0;
+}
+function epochDayISO(day) {
+  return new Date(day * DAY_MS).toISOString().slice(0, 10);
+}
+
+function applyBlockEntry(map, it) {
+  const name = it.packageName;
+  if (!name) return;
+  let e = map.get(name);
+  if (!e) { e = { packageWide: null, versions: new Map() }; map.set(name, e); }
+  const day = epochDay(it.blockedAt);
+  if (it.scope === 'MALWARE_SCOPE_PACKAGE' || !it.version) {
+    if (!e.packageWide || day > e.packageWide) e.packageWide = day;
+  } else {
+    const prev = e.versions.get(it.version);
+    if (!prev || day > prev) e.versions.set(it.version, day);
   }
 }
 
-const statsCache = new Map(); // key → { result, expiresAt }
-const STATS_TTL = 30000; // 30 seconds
-
-Bun.serve({
-  port: Number(process.env.PORT) || 3000,
-  idleTimeout: 60,
-  async fetch(req) {
-    const url = new URL(req.url);
-
-    if (url.pathname === '/') {
-      return new Response(Bun.file(htmlPath), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
-    }
-
-    // npm / JS proxy
-    if (url.pathname.startsWith('/api/cgr/')) {
-      const pkg = url.pathname.slice('/api/cgr/'.length);
-      const user = req.headers.get('x-cgr-user') || '';
-      const pass = req.headers.get('x-cgr-pass') || '';
-      const upstream = `https://libraries.cgr.dev/javascript/${pkg}`;
-      const headers = user ? { 'Authorization': 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64') } : {};
-      try {
-        const res = await fetch(upstream, { headers });
-        const body = await res.text();
-        return new Response(body, { status: res.status, headers: { 'Content-Type': 'application/json' } });
-      } catch (err) {
-        return new Response(JSON.stringify({ error: err.message }), { status: 502, headers: { 'Content-Type': 'application/json' } });
+// Incremental: single walk from just before the newest entry we hold.
+async function syncEcosystemDelta(eco) {
+  const target = mirror.data[eco];
+  let maxBlockedAt = mirror.maxBlockedAt[eco];
+  const params = { ecosystem: eco };
+  if (maxBlockedAt) {
+    // 1h overlap; upserts are idempotent.
+    params.since = new Date(new Date(maxBlockedAt).getTime() - 3600000).toISOString();
+  }
+  let count = 0;
+  await consoleApiList('/libraries/v1/malware/blocklist', params, {
+    pageSize: 500,
+    onPage: (items) => {
+      for (const it of items) {
+        applyBlockEntry(target, it);
+        if (it.blockedAt && it.blockedAt > maxBlockedAt) maxBlockedAt = it.blockedAt;
+        count++;
       }
+    },
+  });
+  mirror.maxBlockedAt[eco] = maxBlockedAt;
+  return count;
+}
+
+async function runPool(tasks, concurrency, fn) {
+  const queue = [...tasks];
+  const errors = [];
+  await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+    while (queue.length) {
+      const t = queue.shift();
+      try { await fn(t); } catch (err) { errors.push(err); }
     }
+  }));
+  return errors;
+}
 
-    // CGR authenticated download proxy (streams tarball back as attachment)
-    if (url.pathname.startsWith('/api/cgr-download/')) {
-      const path = url.pathname.slice('/api/cgr-download/'.length);
-      const user = req.headers.get('x-cgr-user') || '';
-      const pass = req.headers.get('x-cgr-pass') || '';
-      const upstream = `https://libraries.cgr.dev/${path}`;
-      const headers = user ? { 'Authorization': 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64') } : {};
-      try {
-        const res = await fetch(upstream, { headers });
-        const filename = path.split('/').pop() || 'download';
-        const respHeaders = {
-          'Content-Type': res.headers.get('content-type') || 'application/octet-stream',
-          'Content-Disposition': `attachment; filename="${filename}"`,
-        };
-        const len = res.headers.get('content-length');
-        if (len) respHeaders['Content-Length'] = len;
-        return new Response(res.body, { status: res.status, headers: respHeaders });
-      } catch (err) {
-        return new Response(JSON.stringify({ error: err.message }), { status: 502, headers: { 'Content-Type': 'application/json' } });
-      }
-    }
+// Full rebuild: the API caps pages at 500 rows, so a plain walk over ~400k
+// entries is many minutes of sequential requests. Split into monthly windows
+// (dataset starts 2026-01) and fetch them concurrently, then swap atomically.
+function monthlyWindows() {
+  const wins = [];
+  let cursor = new Date('2026-01-01T00:00:00Z');
+  const end = new Date(Date.now() + 86400000);
+  while (cursor < end) {
+    const next = new Date(cursor);
+    next.setUTCMonth(next.getUTCMonth() + 1);
+    wins.push({ since: cursor.toISOString(), before: (next > end ? end : next).toISOString() });
+    cursor = next;
+  }
+  return wins;
+}
 
-    // CGR npm attestations proxy
-    if (url.pathname.startsWith('/api/cgr-attestations/')) {
-      const path = url.pathname.slice('/api/cgr-attestations/'.length);
-      const user = req.headers.get('x-cgr-user') || '';
-      const pass = req.headers.get('x-cgr-pass') || '';
-      const upstream = `https://libraries.cgr.dev/javascript/-/npm/v1/attestations/${path}`;
-      const headers = user ? { 'Authorization': 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64') } : {};
-      try {
-        const res = await fetch(upstream, { headers });
-        const body = await res.text();
-        return new Response(body, { status: res.status, headers: { 'Content-Type': 'application/json' } });
-      } catch (err) {
-        return new Response(JSON.stringify({ error: err.message }), { status: 502, headers: { 'Content-Type': 'application/json' } });
-      }
-    }
+async function syncFull() {
+  const targets = Object.fromEntries(ECOSYSTEMS.map(e => [e, new Map()]));
+  const maxSeen = Object.fromEntries(ECOSYSTEMS.map(e => [e, '']));
+  const counts = Object.fromEntries(ECOSYSTEMS.map(e => [e, 0]));
+  const tasks = [];
+  for (const eco of ECOSYSTEMS) for (const w of monthlyWindows()) tasks.push({ eco, w });
 
-    // npm attestation verification (fetch + cryptographic verify via sigstore)
-    if (url.pathname === '/api/verify-attestation') {
-      const pkg = url.searchParams.get('pkg');
-      const version = url.searchParams.get('version');
-      if (!pkg || !version) return new Response('Missing pkg or version', { status: 400 });
-      const user = req.headers.get('x-cgr-user') || '';
-      const pass = req.headers.get('x-cgr-pass') || '';
-      const cgrAuthHeaders = user ? { 'Authorization': 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64') } : {};
-      const pkgVer = `${pkg}@${version}`;
+  // Prefetch per-ecosystem totals (3 cheap page_size=1 calls) so progress can
+  // report a real percentage and ETA instead of just window counts.
+  let rowsTotal = 0;
+  try {
+    const totals = await Promise.all(ECOSYSTEMS.map(async eco => {
+      const res = await consoleApiGet(`/libraries/v1/malware/blocklist?${new URLSearchParams({ ecosystem: eco, page_size: '1' })}`);
+      return res.ok ? Number((await res.json()).totalCount || 0) : 0;
+    }));
+    rowsTotal = totals.reduce((a, b) => a + b, 0);
+  } catch { /* percent falls back to windows-done ratio */ }
 
-      function extractCommitFromPayload(payload, predicateType) {
-        let commit = null, uri = null;
-        if (predicateType === 'https://slsa.dev/provenance/v1') {
-          const deps = payload.predicate?.buildDefinition?.resolvedDependencies ?? [];
-          for (const dep of deps) {
-            if (dep?.digest?.gitCommit && dep?.uri) { commit = dep.digest.gitCommit; uri = dep.uri; break; }
-          }
-        } else if (predicateType === 'https://slsa.dev/provenance/v0.2') {
-          const src = payload.predicate?.invocation?.configSource ?? payload.predicate?.materials?.[0];
-          commit = src?.digest?.sha1 ?? src?.digest?.gitCommit ?? null;
-          uri = src?.uri ?? null;
-        }
-        if (!commit || !uri) return { commitUrl: null, shortSha: null };
-        let repoUrl = null;
-        const purlMatch = uri.match(/^pkg:github\/([^@]+)/);
-        if (purlMatch) {
-          repoUrl = `https://github.com/${purlMatch[1]}`;
-        } else {
-          const candidate = uri.replace(/^git\+/, '').replace(/@.*$/, '');
-          if (/^https:\/\/(github|gitlab|bitbucket)\.com\//.test(candidate)) repoUrl = candidate;
-        }
-        return repoUrl
-          ? { commitUrl: `${repoUrl}/commit/${commit}`, shortSha: commit.slice(0, 7) }
-          : { commitUrl: null, shortSha: null };
-      }
+  const progress = mirror.progress = {
+    startedAt: new Date().toISOString(),
+    windowsTotal: tasks.length, windowsDone: 0,
+    rowsFetched: 0, rowsTotal,
+    percent: 0, etaSeconds: null,
+  };
+  log('info', 'blocklist warmup starting', { windows: tasks.length, rowsTotal, concurrency: 6, pod: POD_NAME });
 
-      async function processAttestations(data) {
-        if (!data?.attestations?.length) return { hasAttestation: false };
-        const SLSA_TYPES = new Set(['https://slsa.dev/provenance/v1', 'https://slsa.dev/provenance/v0.2']);
-        for (const att of data.attestations) {
-          if (!SLSA_TYPES.has(att.predicateType)) continue;
-
-          let commitUrl = null, shortSha = null;
-          try {
-            const payload = JSON.parse(Buffer.from(att.bundle.dsseEnvelope.payload, 'base64').toString());
-            ({ commitUrl, shortSha } = extractCommitFromPayload(payload, att.predicateType));
-          } catch {}
-
-          let verified = false, identity = null, tlogIndex = null;
-          try {
-            const certBytes = att.bundle.verificationMaterial?.certificate?.rawBytes
-              ?? att.bundle.verificationMaterial?.x509CertificateChain?.certificates?.[0]?.rawBytes;
-            if (certBytes) {
-              const certDer = Buffer.from(certBytes, 'base64');
-              const pemCert = '-----BEGIN CERTIFICATE-----\n' + certDer.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
-              const pubKey = createPublicKey({ key: pemCert, format: 'pem' });
-              const x509 = new X509Certificate(certDer);
-              const dsse = att.bundle.dsseEnvelope;
-              const payloadBuf = Buffer.from(dsse.payload, 'base64');
-              const pae = Buffer.concat([
-                Buffer.from(`DSSEv1 ${dsse.payloadType.length} ${dsse.payloadType} ${payloadBuf.length} `),
-                payloadBuf,
-              ]);
-              const sigBuf = Buffer.from(dsse.signatures[0].sig, 'base64');
-              if (cryptoVerify('SHA256', pae, pubKey, sigBuf) && x509.issuer?.includes('sigstore')) {
-                verified = true;
-                const san = x509.subjectAltName || '';
-                const uriMatch = san.match(/URI:([^\s,]+)/);
-                identity = uriMatch ? uriMatch[1] : null;
-                tlogIndex = att.bundle.verificationMaterial?.tlogEntries?.[0]?.logIndex ?? null;
-              }
-            }
-          } catch {}
-
-          return { hasAttestation: true, verified, commitUrl, shortSha, identity, tlogIndex };
-        }
-        // No SLSA attestation found — only show badge if non-npm-publish types exist
-        const NPM_PUBLISH = 'https://github.com/npm/attestation/tree/main/specs/publish/v0.1';
-        return data.attestations.some(att => att.predicateType !== NPM_PUBLISH)
-          ? { hasAttestation: true, verified: false, commitUrl: null, shortSha: null, identity: null }
-          : { hasAttestation: false };
-      }
-
-      try {
-        const [npmRes, cgrRes] = await Promise.allSettled([
-          fetch(`https://registry.npmjs.org/-/npm/v1/attestations/${pkgVer}`).then(r => r.ok ? r.json() : null).catch(() => null),
-          fetch(`https://libraries.cgr.dev/javascript/-/npm/v1/attestations/${pkgVer}`, { headers: cgrAuthHeaders }).then(r => r.ok ? r.json() : null).catch(() => null),
-        ]);
-        const [npmResult, cgrResult] = await Promise.all([
-          processAttestations(npmRes.status === 'fulfilled' ? npmRes.value : null),
-          processAttestations(cgrRes.status === 'fulfilled' ? cgrRes.value : null),
-        ]);
-        return new Response(JSON.stringify({ npm: npmResult, cgr: cgrResult }), { headers: { 'Content-Type': 'application/json' } });
-      } catch (err) {
-        return new Response(JSON.stringify({ error: err.message }), { status: 502, headers: { 'Content-Type': 'application/json' } });
-      }
-    }
-
-    // Maven metadata
-    if (url.pathname === '/api/maven-metadata') {
-      const group = url.searchParams.get('group');
-      const artifact = url.searchParams.get('artifact');
-      if (!group || !artifact) return new Response('Missing group or artifact', { status: 400 });
-      const groupPath = group.replace(/\./g, '/');
-      const upstream = `https://repo1.maven.org/maven2/${groupPath}/${artifact}/maven-metadata.xml`;
-      try {
-        const res = await fetch(upstream, { headers: { 'User-Agent': 'maven-browser/1.0', 'Accept': 'application/xml, */*' } });
-        const body = await res.text();
-        return new Response(body, { status: res.status, headers: { 'Content-Type': 'application/xml' } });
-      } catch (err) {
-        return new Response(JSON.stringify({ error: err.message }), { status: 502, headers: { 'Content-Type': 'application/json' } });
-      }
-    }
-
-    // Maven timestamps (search.maven.org Solr)
-    if (url.pathname === '/api/maven-timestamps') {
-      const group = url.searchParams.get('group');
-      const artifact = url.searchParams.get('artifact');
-      const start = parseInt(url.searchParams.get('start') || '0', 10);
-      if (!group || !artifact) return new Response('Missing group or artifact', { status: 400 });
-      const q = encodeURIComponent(`g:${group} AND a:${artifact}`);
-      const upstream = `https://search.maven.org/solrsearch/select?q=${q}&core=gav&rows=200&start=${start}&sort=timestamp+desc&wt=json`;
-      try {
-        const res = await fetch(upstream);
-        const body = await res.text();
-        return new Response(body, { status: res.status, headers: { 'Content-Type': 'application/json' } });
-      } catch (err) {
-        return new Response(JSON.stringify({ error: err.message }), { status: 502, headers: { 'Content-Type': 'application/json' } });
-      }
-    }
-
-    // Maven fallback dates via HEAD on POM files
-    if (url.pathname === '/api/maven-dates' && req.method === 'POST') {
-      const { group, artifact, versions } = await req.json();
-      if (!group || !artifact || !Array.isArray(versions)) return new Response('Bad request', { status: 400 });
-      const groupPath = group.replace(/\./g, '/');
-      const results = await Promise.all(
-        versions.map(async v => {
-          const pomUrl = `https://repo1.maven.org/maven2/${groupPath}/${artifact}/${v}/${artifact}-${v}.pom`;
-          try {
-            const res = await fetch(pomUrl, { method: 'HEAD', headers: { 'User-Agent': 'maven-browser/1.0' } });
-            const lastModified = res.headers.get('last-modified');
-            return [v, lastModified ? new Date(lastModified).getTime() : null];
-          } catch {
-            return [v, null];
-          }
-        })
-      );
-      return new Response(JSON.stringify(Object.fromEntries(results)), { headers: { 'Content-Type': 'application/json' } });
-    }
-
-    // Maven / Java CGR proxy
-    if (url.pathname === '/api/cgr-java') {
-      const group = url.searchParams.get('group');
-      const artifact = url.searchParams.get('artifact');
-      const repo = url.searchParams.get('repo') || 'java';
-      const user = req.headers.get('x-cgr-user') || '';
-      const pass = req.headers.get('x-cgr-pass') || '';
-      if (!group || !artifact) return new Response('Missing group or artifact', { status: 400 });
-      const groupPath = group.replace(/\./g, '/');
-      const upstream = `https://libraries.cgr.dev/${repo}/${groupPath}/${artifact}/maven-metadata.xml`;
-      const headers = user ? { 'Authorization': 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64') } : {};
-      try {
-        const res = await fetch(upstream, { headers });
-        const body = await res.text();
-        return new Response(body, { status: res.status, headers: { 'Content-Type': 'application/xml' } });
-      } catch (err) {
-        return new Response(JSON.stringify({ error: err.message }), { status: 502, headers: { 'Content-Type': 'application/json' } });
-      }
-    }
-
-    // Maven built-from-source versions via the Libraries catalog (console-api).
-    // This is the authoritative source of what Chainguard actually builds from
-    // source; the /java/ and /java-upstream/ maven-metadata.xml are a merged
-    // serving view and cannot distinguish built vs proxied. Uses the platform
-    // token (audience console-api.enforce.dev) — same one malware sync uses.
-    if (url.pathname === '/api/cgr-java-catalog') {
-      const group = url.searchParams.get('group');
-      const artifact = url.searchParams.get('artifact');
-      if (!group || !artifact) return new Response('Missing group or artifact', { status: 400 });
-      if (!platformToken) {
-        return new Response(JSON.stringify({ versions: [], authRequired: true }), { headers: { 'Content-Type': 'application/json' } });
-      }
-      const id = `maven:${group}:${artifact}`;
-      const base = `https://console-api.enforce.dev/libraries/v1/artifacts/${encodeURIComponent(id)}/versions`;
-      try {
-        const versions = [];
-        let pageToken = '';
-        for (let i = 0; i < 50; i++) { // safety cap against a runaway paging loop
-          const params = new URLSearchParams({ page_size: '1000' });
-          if (pageToken) params.set('page_token', pageToken);
-          const res = await fetch(`${base}?${params}`, { headers: { Authorization: `Bearer ${platformToken}` } });
-          if (res.status === 404) break; // not in catalog → no built-from-source versions
-          if (!res.ok) {
-            const text = await res.text();
-            return new Response(JSON.stringify({ versions: [], error: `console-api HTTP ${res.status}: ${text.slice(0, 200)}` }), { status: 502, headers: { 'Content-Type': 'application/json' } });
-          }
-          const data = await res.json();
-          for (const it of (data.items || [])) if (it.version) versions.push(it.version);
-          pageToken = data.nextPageToken || data.next_page_token || '';
-          if (!pageToken) break;
-        }
-        return new Response(JSON.stringify({ versions }), { headers: { 'Content-Type': 'application/json' } });
-      } catch (err) {
-        return new Response(JSON.stringify({ versions: [], error: err.message }), { status: 502, headers: { 'Content-Type': 'application/json' } });
-      }
-    }
-
-    // PyPI / Python CGR proxy — PEP 503 simple index
-    if (url.pathname.startsWith('/api/cgr-python/')) {
-      const path = url.pathname.slice('/api/cgr-python/'.length);
-      const user = req.headers.get('x-cgr-user') || '';
-      const pass = req.headers.get('x-cgr-pass') || '';
-      const upstream = `https://libraries.cgr.dev/python/${path}`;
-      const headers = user ? { 'Authorization': 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64') } : {};
-      try {
-        const res = await fetch(upstream, { headers });
-        const body = await res.text();
-        const ct = res.headers.get('content-type') || 'text/html';
-        return new Response(body, { status: res.status, headers: { 'Content-Type': ct } });
-      } catch (err) {
-        return new Response(JSON.stringify({ error: err.message }), { status: 502, headers: { 'Content-Type': 'application/json' } });
-      }
-    }
-
-    // Malware cache status
-    if (url.pathname === '/api/cgr-malware/status') {
-      return new Response(JSON.stringify(malwareStatus()), { headers: { 'Content-Type': 'application/json' } });
-    }
-
-    // Platform token management
-    if (url.pathname === '/api/platform-token' && req.method === 'POST') {
-      const body = await req.json().catch(() => ({}));
-      const token = (body.token || '').trim();
-      if (token && !tokenAudienceOk(token)) {
-        const auds = parsePlatformTokenAudiences(token);
-        return new Response(JSON.stringify({
-          error: `Token has wrong audience (${auds ? auds.join(', ') : 'none'}). ` +
-                 `Mint one with: chainctl auth token --audience ${EXPECTED_TOKEN_AUDIENCE}`,
-        }), { status: 400, headers: { 'Content-Type': 'application/json' } });
-      }
-      setPlatformToken(token || null);
-      return new Response(JSON.stringify({ ok: true, status: malwareStatus().platformToken }), { headers: { 'Content-Type': 'application/json' } });
-    }
-
-    if (url.pathname === '/api/platform-token/refresh' && req.method === 'POST') {
-      const token = await refreshPlatformTokenViaChainctl();
-      if (!token) return new Response(JSON.stringify({ error: 'chainctl refresh failed — check server logs' }), { status: 500, headers: { 'Content-Type': 'application/json' } });
-      return new Response(JSON.stringify({ ok: true, status: malwareStatus().platformToken }), { headers: { 'Content-Type': 'application/json' } });
-    }
-
-    // Malware cache sync (fire-and-forget). Server kicks off the sync in the
-    // background; client polls /api/cgr-malware/status for progress.
-    if (url.pathname === '/api/cgr-malware/sync' && req.method === 'POST') {
-      if (syncState.running) {
-        return new Response(JSON.stringify({ error: 'Sync already in progress', status: malwareStatus() }), { status: 409, headers: { 'Content-Type': 'application/json' } });
-      }
-      const body = await req.json().catch(() => ({}));
-      const full = body.full === true;
-      // Client can supply a token to override the server-stored one (e.g. fresh paste from settings)
-      const token = (body.platformToken || '').trim() || platformToken;
-      if (body.platformToken?.trim()) setPlatformToken(body.platformToken.trim());
-      if (!token) return new Response(JSON.stringify({ error: 'No platform token set — paste one in Settings first' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
-
-      runMalwareSync({ token, full }).catch(() => { /* err captured in syncState.error */ });
-
-      return new Response(JSON.stringify({ started: true, status: malwareStatus() }), { status: 202, headers: { 'Content-Type': 'application/json' } });
-    }
-
-    if (url.pathname === '/api/cgr-malware/sync/cancel' && req.method === 'POST') {
-      if (!syncState.running) {
-        return new Response(JSON.stringify({ error: 'No sync running' }), { status: 409, headers: { 'Content-Type': 'application/json' } });
-      }
-      syncState.cancelled = true;
-      return new Response(JSON.stringify({ ok: true }), { headers: { 'Content-Type': 'application/json' } });
-    }
-
-    // Malware enrichment (fire-and-forget).
-    if (url.pathname === '/api/cgr-malware/enrich' && req.method === 'POST') {
-      if (enrichState.running) {
-        return new Response(JSON.stringify({ error: 'Enrichment already in progress', state: enrichState }), { status: 409, headers: { 'Content-Type': 'application/json' } });
-      }
-      runMalwareEnrich().catch(() => {});
-      return new Response(JSON.stringify({ started: true, state: enrichState }), { status: 202, headers: { 'Content-Type': 'application/json' } });
-    }
-
-    // Enrichment status.
-    if (url.pathname === '/api/cgr-malware/enrich/status') {
-      const counts = db.prepare(`
-        SELECT
-          COUNT(*) AS total,
-          COUNT(CASE WHEN published_at IS NOT NULL AND published_at NOT IN ('NOT_FOUND','ERROR') THEN 1 END) AS enriched,
-          COUNT(CASE WHEN published_at IS NULL THEN 1 END) AS pending,
-          COUNT(CASE WHEN published_at IN ('NOT_FOUND','ERROR') THEN 1 END) AS unavailable
-        FROM malware
-      `).get();
-      return new Response(JSON.stringify({ ...counts, enrichState: { ...enrichState } }), { headers: { 'Content-Type': 'application/json' } });
-    }
-
-    // Detection lag statistics (TTL-cached for 30s per unique param string).
-    if (url.pathname === '/api/cgr-malware/stats') {
-      const cacheKey = url.search;
-      const cached = statsCache.get(cacheKey);
-      if (cached && cached.expiresAt > Date.now()) {
-        return new Response(cached.result, { headers: { 'Content-Type': 'application/json', 'X-Cache': 'HIT' } });
-      }
-
-      const eco   = url.searchParams.get('eco')   || '';
-      const since = url.searchParams.get('since') || '';
-      const until = url.searchParams.get('until') || '';
-
-      const pub_since = url.searchParams.get('pub_since') || '';
-      const pub_until = url.searchParams.get('pub_until') || '';
-
-      const source = url.searchParams.get('source') || '';
-
-      const where = [`published_at IS NOT NULL`, `published_at NOT IN ('NOT_FOUND','ERROR')`, `blocked_at >= published_at`];
-      const args = [];
-      if (eco)       { where.push('ecosystem = ?');     args.push(eco); }
-      if (source)    { where.push('source = ?');        args.push(source); }
-      if (since)     { where.push('blocked_at >= ?');   args.push(since); }
-      if (until)     { where.push('blocked_at <  ?');   args.push(until); }
-      if (pub_since) { where.push('published_at >= ?'); args.push(pub_since); }
-      if (pub_until) { where.push('published_at <  ?'); args.push(pub_until); }
-      const whereSql = `WHERE ${where.join(' AND ')}`;
-      const lagExpr = `(julianday(blocked_at) - julianday(published_at)) * 86400.0`;
-
-      const overall = db.prepare(
-        `SELECT COUNT(*) AS n, AVG(${lagExpr}) AS mean_s, MIN(${lagExpr}) AS min_s, MAX(${lagExpr}) AS max_s FROM malware ${whereSql}`
-      ).get(...args);
-
-      const percentileRows = overall.n > 0 ? db.prepare(`
-        WITH ranked AS (
-          SELECT ${lagExpr} AS lag_s, ROW_NUMBER() OVER (ORDER BY ${lagExpr}) AS rn, COUNT(*) OVER () AS total
-          FROM malware ${whereSql}
-        )
-        SELECT
-          AVG(CASE WHEN rn IN ((total+1)/2, (total+2)/2) THEN lag_s END) AS median_s,
-          MAX(CASE WHEN rn = CAST(CEIL(total * 0.9) AS INTEGER) THEN lag_s END) AS p90_s,
-          MAX(CASE WHEN rn = CAST(CEIL(total * 0.99) AS INTEGER) THEN lag_s END) AS p99_s
-        FROM ranked
-      `).get(...args) : null;
-
-      // % detected within thresholds
-      const thresholds = overall.n > 0 ? db.prepare(`
-        SELECT
-          ROUND(100.0 * SUM(CASE WHEN ${lagExpr} < 3600    THEN 1 ELSE 0 END) / COUNT(*), 1) AS pct_1h,
-          ROUND(100.0 * SUM(CASE WHEN ${lagExpr} < 10800   THEN 1 ELSE 0 END) / COUNT(*), 1) AS pct_3h,
-          ROUND(100.0 * SUM(CASE WHEN ${lagExpr} < 43200   THEN 1 ELSE 0 END) / COUNT(*), 1) AS pct_12h,
-          ROUND(100.0 * SUM(CASE WHEN ${lagExpr} < 86400   THEN 1 ELSE 0 END) / COUNT(*), 1) AS pct_24h,
-          ROUND(100.0 * SUM(CASE WHEN ${lagExpr} < 604800  THEN 1 ELSE 0 END) / COUNT(*), 1) AS pct_7d
-        FROM malware ${whereSql}
-      `).get(...args) : null;
-
-      const byEco = db.prepare(
-        `SELECT ecosystem, COUNT(*) AS n, AVG(${lagExpr}) AS mean_s FROM malware ${whereSql} GROUP BY ecosystem`
-      ).all(...args);
-
-      // Histogram grouped by (bucket, source) so the UI can render stacked bars
-      const BUCKET_ORDER = ['<15m','<30m','<1h','1-6h','6-24h','1-7d','7-30d','>30d'];
-      const bucketExpr = `CASE
-        WHEN ${lagExpr} < 900     THEN '<15m'
-        WHEN ${lagExpr} < 1800    THEN '<30m'
-        WHEN ${lagExpr} < 3600    THEN '<1h'
-        WHEN ${lagExpr} < 21600   THEN '1-6h'
-        WHEN ${lagExpr} < 86400   THEN '6-24h'
-        WHEN ${lagExpr} < 604800  THEN '1-7d'
-        WHEN ${lagExpr} < 2592000 THEN '7-30d'
-        ELSE '>30d'
-      END`;
-      const histRaw = db.prepare(`
-        SELECT ${bucketExpr} AS bucket, COALESCE(source, 'unknown') AS src, COUNT(*) AS n
-        FROM malware ${whereSql}
-        GROUP BY bucket, src
-      `).all(...args);
-
-      const histMap = {};
-      for (const r of histRaw) {
-        if (!histMap[r.bucket]) histMap[r.bucket] = { bucket: r.bucket, n: 0, bySource: {} };
-        histMap[r.bucket].n += r.n;
-        histMap[r.bucket].bySource[r.src] = r.n;
-      }
-      const histogram = BUCKET_ORDER
-        .map(b => histMap[b] || { bucket: b, n: 0, bySource: {} })
-        .filter(b => b.n > 0);
-
-      const body = JSON.stringify({
-        overall: {
-          ...overall,
-          median_s: percentileRows?.median_s ?? null,
-          p90_s:    percentileRows?.p90_s    ?? null,
-          p99_s:    percentileRows?.p99_s    ?? null,
-          ...thresholds,
-        },
-        byEco,
-        histogram,
+  let lastLogAt = Date.now();
+  const noteProgress = (force = false) => {
+    const elapsed = (Date.now() - Date.parse(progress.startedAt)) / 1000;
+    const frac = progress.rowsTotal > 0 ? progress.rowsFetched / progress.rowsTotal
+      : progress.windowsTotal > 0 ? progress.windowsDone / progress.windowsTotal : 0;
+    progress.percent = Math.min(99, Math.floor(frac * 100));
+    progress.etaSeconds = frac > 0.02 ? Math.max(0, Math.round(elapsed / frac - elapsed)) : null;
+    if (force || Date.now() - lastLogAt >= 15000) {
+      lastLogAt = Date.now();
+      log('info', 'blocklist warmup progress', {
+        percent: progress.percent, fetched: progress.rowsFetched, total: progress.rowsTotal,
+        windowsDone: progress.windowsDone, windowsTotal: progress.windowsTotal,
+        etaSeconds: progress.etaSeconds, elapsedSeconds: Math.round(elapsed),
       });
-      statsCache.set(cacheKey, { result: body, expiresAt: Date.now() + STATS_TTL });
-      return new Response(body, { headers: { 'Content-Type': 'application/json' } });
     }
+  };
 
-    // Malware search (filtered, server-side).
-    if (url.pathname === '/api/cgr-malware/search') {
-      const eco     = url.searchParams.get('eco')     || '';
-      const q       = url.searchParams.get('q')       || '';
-      const ver     = url.searchParams.get('version') || '';
-      const reason  = url.searchParams.get('reason')  || '';
-      const src     = url.searchParams.get('source')  || '';
-      const since   = url.searchParams.get('since')   || '';
-      const until   = url.searchParams.get('until')   || '';
-      const exact     = url.searchParams.get('exact')     === '1';
-      const lag_min_s = url.searchParams.get('lag_min_s') || '';
-      const lag_max_s = url.searchParams.get('lag_max_s') || '';
-      const pub_since = url.searchParams.get('pub_since') || '';
-      const pub_until = url.searchParams.get('pub_until') || '';
-      const limit   = Math.min(parseInt(url.searchParams.get('limit')  || '200', 10) || 200, 1000);
-      const offset  = parseInt(url.searchParams.get('offset') || '0',  10) || 0;
+  const errors = await runPool(tasks, 6, async ({ eco, w }) => {
+    await consoleApiList('/libraries/v1/malware/blocklist',
+      { ecosystem: eco, since: w.since, before: w.before }, {
+        pageSize: 500,
+        onPage: (items) => {
+          for (const it of items) {
+            applyBlockEntry(targets[eco], it);
+            if (it.blockedAt && it.blockedAt > maxSeen[eco]) maxSeen[eco] = it.blockedAt;
+            counts[eco]++;
+          }
+          progress.rowsFetched += items.length;
+          noteProgress();
+        },
+      });
+    progress.windowsDone++;
+    noteProgress();
+  });
+  if (errors.length) throw new Error(`${errors.length} window(s) failed: ${errors[0].message}`);
+  for (const eco of ECOSYSTEMS) {
+    mirror.data[eco] = targets[eco];
+    mirror.maxBlockedAt[eco] = maxSeen[eco];
+    mirror.warm[eco] = true;
+  }
+  return Object.values(counts).reduce((a, b) => a + b, 0);
+}
 
-      const where = eco ? ['ecosystem = ?'] : [];
-      const args  = eco ? [eco] : [];
-      if (q)     { where.push(exact ? 'package_name = ?' : 'package_name LIKE ?'); args.push(exact ? q : `%${q}%`); }
-      if (ver)   { where.push(exact ? 'version = ?'      : 'version LIKE ?');      args.push(exact ? ver : `%${ver}%`); }
-      if (reason){ where.push('reason_json LIKE ?');  args.push(`%${reason}%`); }
-      if (src)   { where.push('source = ?');          args.push(src); }
-      if (since) { where.push('blocked_at >= ?');     args.push(since); }
-      if (until) { where.push('blocked_at <  ?');     args.push(until); }
-      if (pub_since) { where.push(`published_at IS NOT NULL AND published_at NOT IN ('NOT_FOUND','ERROR') AND published_at >= ?`); args.push(pub_since); }
-      if (pub_until) { where.push(`published_at IS NOT NULL AND published_at NOT IN ('NOT_FOUND','ERROR') AND published_at <  ?`); args.push(pub_until); }
-      if (lag_min_s || lag_max_s) {
-        where.push(`published_at IS NOT NULL AND published_at NOT IN ('NOT_FOUND','ERROR')`);
-        const lagCol = `(julianday(blocked_at)-julianday(published_at))*86400.0`;
-        if (lag_min_s) { where.push(`${lagCol} >= ?`); args.push(parseFloat(lag_min_s)); }
-        if (lag_max_s) { where.push(`${lagCol} <  ?`); args.push(parseFloat(lag_max_s)); }
+async function runBlocklistSync({ full }) {
+  if (mirror.syncing) return;
+  try {
+    await consoleApiToken();
+  } catch (err) {
+    mirror.lastError = `no console-api credentials (${err.message})`;
+    return; // no point walking pages without a token; retried next interval
+  }
+  mirror.syncing = true;
+  const started = Date.now();
+  try {
+    // One failing walk must not abort the others.
+    const settled = full
+      ? await Promise.allSettled([syncFull()])
+      : await Promise.allSettled(ECOSYSTEMS.map(e => syncEcosystemDelta(e)));
+    const failures = settled
+      .map((r, i) => r.status === 'rejected' ? `${full ? 'full' : ECOSYSTEMS[i]}: ${r.reason.message}` : null)
+      .filter(Boolean);
+    mirror.entries = ECOSYSTEMS.reduce((s, e) => {
+      let n = 0;
+      for (const v of mirror.data[e].values()) n += v.versions.size + (v.packageWide ? 1 : 0);
+      return s + n;
+    }, 0);
+    mirror.lastSyncAt = new Date().toISOString();
+    if (full && failures.length === 0) mirror.lastFullSyncAt = Date.now();
+    mirror.lastError = failures.length ? failures.join('; ') : null;
+    const fetched = settled.reduce((a, r) => a + (r.status === 'fulfilled' ? r.value : 0), 0);
+    if (failures.length) log('error', 'blocklist sync partially failed', { full, failures, entries: mirror.entries });
+    else log('info', 'blocklist sync complete', {
+      full, seconds: Math.round((Date.now() - started) / 1000), fetched, entries: mirror.entries,
+    });
+  } finally {
+    mirror.syncing = false;
+    mirror.progress = null;
+  }
+}
+
+function scheduleBlocklistSync() {
+  if ((process.env.BLOCKLIST_SYNC_INTERVAL || '').toLowerCase() === 'off') {
+    log('info', 'blocklist mirror sync disabled; per-package checks go live to the API');
+    return;
+  }
+  const jitter = () => 1 + (Math.random() - 0.5) * 0.2;
+  // Stagger warmup starts so simultaneously-created replicas don't hit the API
+  // in lockstep (only when running with an in-cluster identity).
+  const startDelay = CHAINGUARD_IDENTITY ? Math.random() * 15000 : 0;
+  setTimeout(() => runBlocklistSync({ full: true }), startDelay).unref();
+  setInterval(() => {
+    const allWarm = ECOSYSTEMS.every(e => mirror.warm[e]);
+    const full = !allWarm || (Date.now() - mirror.lastFullSyncAt > FULL_RESYNC_INTERVAL * jitter());
+    runBlocklistSync({ full });
+  }, SYNC_INTERVAL * jitter()).unref();
+}
+
+// Minimal public payload: membership + dates only. malid / reason / description
+// / source are intentionally never exposed by this server.
+function malwareEntryPublic(entry) {
+  if (!entry) return null;
+  const versions = {};
+  let maxDay = entry.packageWide || 0;
+  for (const [v, day] of entry.versions) {
+    versions[v] = epochDayISO(day);
+    if (day > maxDay) maxDay = day;
+  }
+  return {
+    blocked: true,
+    packageWide: !!entry.packageWide,
+    blockedAt: maxDay ? epochDayISO(maxDay) : null,
+    versions,
+  };
+}
+
+async function malwareLookup(ecoDb, name) {
+  if (mirror.warm[ecoDb]) {
+    return { entry: mirror.data[ecoDb].get(name) || null, stale: false };
+  }
+  // Cold mirror: live exact-name query, memoized briefly.
+  const memoKey = `${ecoDb}:${name}`;
+  const memo = caches.liveMal.get(memoKey);
+  if (memo !== undefined) return { entry: memo, stale: true };
+  const items = await consoleApiList('/libraries/v1/malware/blocklist',
+    { ecosystem: ecoDb, package_name: name }, { pageSize: 500, maxPages: 3 });
+  let entry = null;
+  if (items.length) {
+    const m = new Map();
+    for (const it of items) applyBlockEntry(m, it);
+    entry = m.get(name) || null;
+  }
+  caches.liveMal.set(memoKey, entry, TTL.liveMal);
+  return { entry, stale: true };
+}
+
+// ── Policy + blocked packages ─────────────────────────────────────────────────
+
+const DEFAULT_COOLDOWN_DAYS = 7; // Chainguard system default when no custom binding
+
+function normalizeMode(mode) {
+  if (mode === 'LIBRARY_POLICY_BINDING_MODE_ENFORCED') return 'ENFORCED';
+  if (mode === 'LIBRARY_POLICY_BINDING_MODE_LOG') return 'LOG';
+  return mode || 'UNKNOWN';
+}
+
+async function policyData() {
+  const cached = caches.api.get('policy');
+  if (cached) return cached;
+  const parent = await orgUidp();
+  const [bindings, policies] = await Promise.all([
+    consoleApiList('/libraries/v1/policy-bindings', { parent_id: parent }),
+    consoleApiList('/libraries/v1/policies', { parent_id: parent }),
+  ]);
+  const byId = new Map(policies.map(p => [p.id, p]));
+  const ecosystems = {};
+  for (const ecoEnum of ['JAVASCRIPT', 'PYTHON', 'JAVA']) {
+    const binding = bindings.find(b => b.ecosystem === ecoEnum);
+    const policy = binding ? byId.get(binding.policy) : null;
+    ecosystems[ecoEnum] = binding ? {
+      bound: true,
+      mode: normalizeMode(binding.mode),
+      policyName: policy?.name || null,
+      // Unset cooldownDays inherits the system default (7); 0 disables the gate.
+      cooldownDays: policy?.cooldownDays ?? DEFAULT_COOLDOWN_DAYS,
+      blockList: (policy?.blockList || []).map(b => b.purl),
+      allowList: (policy?.allowList || []).map(a => ({
+        purl: a.purl,
+        bypassCooldown: !!a.bypassCooldown,
+        bypassMalware: !!a.bypassMalware,
+      })),
+    } : {
+      bound: false,
+      mode: 'DEFAULT',
+      policyName: null,
+      cooldownDays: DEFAULT_COOLDOWN_DAYS,
+      blockList: [],
+      allowList: [],
+    };
+  }
+  const result = { fetchedAt: new Date().toISOString(), org: orgState.name, ecosystems };
+  caches.api.set('policy', result, TTL.policy);
+  return result;
+}
+
+// purl → { name, version } (name includes namespace, e.g. "@scope/pkg" or "group/artifact").
+function parsePurl(purl) {
+  const m = /^pkg:[^/]+\/(.+)$/.exec(purl || '');
+  if (!m) return { name: purl || '', version: '' };
+  let rest = m[1];
+  const qIdx = rest.search(/[?#]/);
+  if (qIdx >= 0) rest = rest.slice(0, qIdx);
+  const atIdx = rest.lastIndexOf('@');
+  let name = rest, version = '';
+  if (atIdx > 0) { name = rest.slice(0, atIdx); version = rest.slice(atIdx + 1); }
+  try { name = decodeURIComponent(name); version = decodeURIComponent(version); } catch {}
+  return { name, version };
+}
+
+const BLOCKED_EVENTS_CAP = 5000;
+
+async function blockedPackagesData() {
+  const cached = caches.api.get('blocked');
+  if (cached) return cached;
+  const parent = await orgUidp();
+  let truncated = false;
+  let totalCount = 0;
+  const items = [];
+  await consoleApiList('/libraries/v1/blocked-packages', { parent_id: parent }, {
+    pageSize: 1000,
+    maxPages: Math.ceil(BLOCKED_EVENTS_CAP / 1000),
+    onPage: (page, data) => {
+      totalCount = Number(data.totalCount || 0);
+      items.push(...page);
+    },
+  });
+  if (totalCount > items.length) truncated = true;
+  const rows = items.slice(0, BLOCKED_EVENTS_CAP).map(ev => {
+    const { name, version } = parsePurl(ev.purl);
+    return {
+      purl: ev.purl,
+      name, version,
+      ecosystem: ev.ecosystem,                 // JAVASCRIPT | PYTHON | JAVA
+      mode: normalizeMode(ev.mode),
+      reason: ev.reason,                       // cooldown | malware | policy
+      publishDate: ev.publishDate || null,
+      cooldownDays: ev.cooldownDays ?? null,
+      unblocksAt: ev.unblocksAt || null,
+      firstBlockedAt: ev.firstBlockedAt || null,
+      lastBlockedAt: ev.lastBlockedAt || null,
+      attemptCount: ev.attemptCount || 0,
+    };
+  });
+  // Annotate each event with whether it would still block a pull today:
+  //   cooldown → unblocksAt in the future
+  //   malware  → (package, version) still on the blocklist mirror (null while cold)
+  //   policy   → purl still matched by the bound policy's block list
+  const policy = await policyData().catch(() => null);
+  for (const row of rows) row.activeNow = eventActiveNow(row, policy);
+
+  const result = { fetchedAt: new Date().toISOString(), org: orgState.name, totalCount, truncated, items: rows };
+  caches.api.set('blocked', result, TTL.blocked);
+  return result;
+}
+
+function purlsMatch(rulePurl, eventPurl) {
+  const norm = p => { try { return decodeURIComponent(p || ''); } catch { return p || ''; } };
+  const rule = norm(rulePurl), ev = norm(eventPurl);
+  if (rule === ev) return true;
+  // Versionless rule blocks every version: compare against the event purl minus @version.
+  const at = ev.lastIndexOf('@');
+  return at > ev.indexOf('/') && rule === ev.slice(0, at);
+}
+
+function eventActiveNow(ev, policy) {
+  if (ev.reason === 'cooldown') {
+    return ev.unblocksAt ? Date.parse(ev.unblocksAt) > Date.now() : null;
+  }
+  if (ev.reason === 'malware') {
+    const ecoDb = POLICY_TO_DB[ev.ecosystem];
+    if (!ecoDb || !mirror.warm[ecoDb]) return null; // unknown while the mirror is cold
+    const map = mirror.data[ecoDb];
+    const entry = map.get(ev.name) || (ecoDb === 'PyPI' ? map.get(ev.name.toLowerCase()) : null);
+    if (!entry) return false;
+    return !!(entry.packageWide || (ev.version && entry.versions.has(ev.version)));
+  }
+  if (ev.reason === 'policy') {
+    const pol = policy?.ecosystems?.[ev.ecosystem];
+    if (!pol) return null;
+    return (pol.blockList || []).some(p => purlsMatch(p, ev.purl));
+  }
+  return null;
+}
+
+// ── Input validation ──────────────────────────────────────────────────────────
+// Package identifiers get spliced into upstream URL paths. Constrain them to
+// each ecosystem's real charset so encoded traversal (..%2F) or query smuggling
+// cannot address other paths on the upstream hosts with the server's identity.
+
+const NPM_NAME_RE = /^(@[A-Za-z0-9._~*-]+\/)?[A-Za-z0-9._~*-]+$/;
+const PYPI_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const MAVEN_PART_RE = /^[A-Za-z0-9._-]+$/;
+const MAVEN_VERSION_RE = /^[A-Za-z0-9._+-]+$/;
+
+// Decode a client-encoded npm name ("%40scope%2Fname") and validate it.
+// Returns the decoded name, or null when it isn't a plausible npm package.
+function decodeNpmName(raw) {
+  let name;
+  try { name = decodeURIComponent(raw || ''); } catch { return null; }
+  if (!NPM_NAME_RE.test(name)) return null;
+  if (name.split('/').some(s => s === '.' || s === '..')) return null;
+  return name;
+}
+
+function decodePypiName(raw) {
+  let name;
+  try { name = decodeURIComponent((raw || '').replace(/\/+$/, '')); } catch { return null; }
+  if (!PYPI_NAME_RE.test(name) || name === '.' || name === '..') return null;
+  return name;
+}
+
+function validMavenCoord(group, artifact) {
+  return MAVEN_PART_RE.test(group || '') && !group.includes('..') &&
+         MAVEN_PART_RE.test(artifact || '') && !artifact.includes('..');
+}
+
+// ── HTTP helpers ──────────────────────────────────────────────────────────────
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
+function sendBody(res, status, body, contentType, extraHeaders) {
+  res.writeHead(status, {
+    'Content-Type': contentType,
+    'X-Content-Type-Options': 'nosniff',
+    ...(extraHeaders || {}),
+  });
+  res.end(body);
+}
+
+function degraded(res, reason) {
+  sendJson(res, 503, { degraded: true, reason });
+}
+
+function readBody(req, limit = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', c => {
+      size += c.length;
+      if (size > limit) { reject(new Error('body too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+async function readJsonBody(req) {
+  try { return JSON.parse(await readBody(req) || '{}'); } catch { return {}; }
+}
+
+// Read an upstream response body with a hard byte cap — a handful of very
+// large metadata documents fetched concurrently must not balloon the heap.
+const MAX_PROXY_BYTES = 32 * 1024 * 1024;
+
+async function readBodyCapped(up, cap = MAX_PROXY_BYTES) {
+  const len = Number(up.headers.get('content-length') || 0);
+  if (len > cap) throw new Error(`upstream response too large (${len} bytes)`);
+  if (!up.body) return '';
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of up.body) {
+    size += chunk.byteLength;
+    if (size > cap) throw new Error('upstream response too large');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+// Cached upstream proxy: caches 2xx (ttl) and 404 (short ttl) bodies.
+async function proxyCached(res, { cache, key, ttl, url, headers, contentType }) {
+  const hit = cache.get(key);
+  if (hit) {
+    sendBody(res, hit.status, hit.body, hit.ct, { 'X-Cache': 'HIT' });
+    return;
+  }
+  let up, body;
+  try {
+    up = await fetchUpstream(url, { headers });
+    body = await readBodyCapped(up);
+  } catch (err) {
+    sendJson(res, 502, { error: err.message });
+    return;
+  }
+  const ct = contentType || up.headers.get('content-type') || 'application/octet-stream';
+  if (up.ok) cache.set(key, { status: up.status, body, ct }, ttl, body.length * 2);
+  else if (up.status === 404) cache.set(key, { status: 404, body, ct }, TTL.notFound, body.length * 2);
+  sendBody(res, up.status, body, ct);
+}
+
+// ── Static index ──────────────────────────────────────────────────────────────
+
+async function serveIndex(req, res) {
+  try {
+    const st = await stat(htmlPath);
+    const etag = `"${st.mtimeMs}-${st.size}"`;
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, { ETag: etag });
+      res.end();
+      return;
+    }
+    const html = await readFile(htmlPath);
+    sendBody(res, 200, html, 'text/html; charset=utf-8', {
+      ETag: etag,
+      'Cache-Control': 'no-cache',
+      // Single-file SPA: inline script/style are its own, so 'unsafe-inline'
+      // is required; everything else is locked to the app's origin.
+      'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+    });
+  } catch (err) {
+    sendBody(res, 500, `index.html unavailable: ${err.message}`, 'text/plain');
+  }
+}
+
+// ── Request handling ──────────────────────────────────────────────────────────
+
+let shuttingDown = false;
+
+async function handle(req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  const p = url.pathname;
+
+  if (p === '/' && req.method === 'GET') return serveIndex(req, res);
+
+  if (p === '/healthz') return sendBody(res, 200, 'ok', 'text/plain');
+
+  if (p === '/readyz') {
+    const warm = ECOSYSTEMS.every(e => mirror.warm[e]);
+    const body = {
+      ready: !shuttingDown,
+      pod: POD_NAME,
+      tokens: { consoleApi: consoleApiTokenOk(), registry: await registryCredsOk() },
+      authError: tokenState.lastError,
+      org: { value: CHAINGUARD_ORG || null, resolved: !!orgState.uidp },
+      blocklist: {
+        warm, entries: mirror.entries, lastSyncAt: mirror.lastSyncAt,
+        syncing: mirror.syncing, lastError: mirror.lastError,
+        ...(mirror.progress ? { progress: mirror.progress } : {}),
+      },
+    };
+    return sendJson(res, shuttingDown ? 503 : 200, body);
+  }
+
+  // ---- Chainguard registry proxies (server-held identity) ----
+
+  if (p.startsWith('/api/cgr/') && req.method === 'GET') {
+    const name = decodeNpmName(p.slice('/api/cgr/'.length));
+    if (!name) return sendBody(res, 400, 'Invalid package name', 'text/plain');
+    const auth = await registryAuthHeader().catch(() => null);
+    if (!auth) return degraded(res, 'registry-auth');
+    return proxyCached(res, {
+      cache: caches.cgr, key: `js:${name}`, ttl: TTL.cgr,
+      url: `${LIBRARIES}/javascript/${encodeURIComponent(name)}`,
+      headers: { Authorization: auth },
+      contentType: 'application/json',
+    });
+  }
+
+  if (p === '/api/cgr-java' && req.method === 'GET') {
+    const group = url.searchParams.get('group');
+    const artifact = url.searchParams.get('artifact');
+    if (!group || !artifact) return sendBody(res, 400, 'Missing group or artifact', 'text/plain');
+    if (!validMavenCoord(group, artifact)) return sendBody(res, 400, 'Invalid Maven coordinates', 'text/plain');
+    const auth = await registryAuthHeader().catch(() => null);
+    if (!auth) return degraded(res, 'registry-auth');
+    const groupPath = group.replace(/\./g, '/');
+    return proxyCached(res, {
+      cache: caches.cgr, key: `java:${group}:${artifact}`, ttl: TTL.cgr,
+      url: `${LIBRARIES}/java/${groupPath}/${artifact}/maven-metadata.xml`,
+      headers: { Authorization: auth },
+      contentType: 'application/xml',
+    });
+  }
+
+  if (p.startsWith('/api/cgr-python/') && req.method === 'GET') {
+    // Only the PEP 503 per-package index is ever requested: simple/<name>/
+    const m = /^simple\/([^/]+)\/?$/.exec(p.slice('/api/cgr-python/'.length));
+    const name = m ? decodePypiName(m[1]) : null;
+    if (!name) return sendBody(res, 400, 'Invalid package path', 'text/plain');
+    const auth = await registryAuthHeader().catch(() => null);
+    if (!auth) return degraded(res, 'registry-auth');
+    return proxyCached(res, {
+      cache: caches.cgr, key: `py:${name}`, ttl: TTL.cgr,
+      url: `${LIBRARIES}/python/simple/${encodeURIComponent(name)}/`,
+      headers: { Authorization: auth },
+      // The client parses this with DOMParser; never let a browser render
+      // upstream-shaped HTML from the dashboard's own origin.
+      contentType: 'text/plain; charset=utf-8',
+    });
+  }
+
+  // ---- Public registry proxies (browser has no egress in firewalled nets) ----
+
+  if (p.startsWith('/api/npm-meta/') && req.method === 'GET') {
+    const name = decodeNpmName(p.slice('/api/npm-meta/'.length));
+    if (!name) return sendBody(res, 400, 'Invalid package name', 'text/plain');
+    return proxyCached(res, {
+      cache: caches.npmMeta, key: name, ttl: TTL.publicMeta,
+      url: `https://registry.npmjs.org/${encodeURIComponent(name)}`,
+      contentType: 'application/json',
+    });
+  }
+
+  if (p.startsWith('/api/pypi-meta/') && req.method === 'GET') {
+    const name = decodePypiName(p.slice('/api/pypi-meta/'.length));
+    if (!name) return sendBody(res, 400, 'Invalid package name', 'text/plain');
+    return proxyCached(res, {
+      cache: caches.pypiMeta, key: name, ttl: TTL.publicMeta,
+      url: `https://pypi.org/pypi/${encodeURIComponent(name)}/json`,
+      contentType: 'application/json',
+    });
+  }
+
+  if (p === '/api/maven-metadata' && req.method === 'GET') {
+    const group = url.searchParams.get('group');
+    const artifact = url.searchParams.get('artifact');
+    if (!group || !artifact) return sendBody(res, 400, 'Missing group or artifact', 'text/plain');
+    if (!validMavenCoord(group, artifact)) return sendBody(res, 400, 'Invalid Maven coordinates', 'text/plain');
+    const groupPath = group.replace(/\./g, '/');
+    return proxyCached(res, {
+      cache: caches.maven, key: `meta:${group}:${artifact}`, ttl: TTL.publicMeta,
+      url: `https://repo1.maven.org/maven2/${groupPath}/${artifact}/maven-metadata.xml`,
+      headers: { 'User-Agent': 'cgr-dashboard/1.0', Accept: 'application/xml, */*' },
+      contentType: 'application/xml',
+    });
+  }
+
+  if (p === '/api/maven-timestamps' && req.method === 'GET') {
+    const group = url.searchParams.get('group');
+    const artifact = url.searchParams.get('artifact');
+    const start = Math.min(Math.max(parseInt(url.searchParams.get('start') || '0', 10) || 0, 0), 20000);
+    if (!group || !artifact) return sendBody(res, 400, 'Missing group or artifact', 'text/plain');
+    if (!validMavenCoord(group, artifact)) return sendBody(res, 400, 'Invalid Maven coordinates', 'text/plain');
+    const q = encodeURIComponent(`g:${group} AND a:${artifact}`);
+    return proxyCached(res, {
+      cache: caches.maven, key: `ts:${group}:${artifact}:${start}`, ttl: TTL.publicMeta,
+      url: `https://search.maven.org/solrsearch/select?q=${q}&core=gav&rows=200&start=${start}&sort=timestamp+desc&wt=json`,
+      contentType: 'application/json',
+    });
+  }
+
+  if (p === '/api/maven-dates' && req.method === 'POST') {
+    const { group, artifact, versions } = await readJsonBody(req);
+    if (!group || !artifact || !Array.isArray(versions)) return sendBody(res, 400, 'Bad request', 'text/plain');
+    if (!validMavenCoord(group, artifact)) return sendBody(res, 400, 'Invalid Maven coordinates', 'text/plain');
+    const groupPath = group.replace(/\./g, '/');
+    const list = versions
+      .filter(v => typeof v === 'string' && MAVEN_VERSION_RE.test(v) && !v.includes('..'))
+      .slice(0, 300);
+    const out = [];
+    // Bounded fan-out: one request must not burst hundreds of upstream calls.
+    await runPool(list.map((v, i) => ({ v, i })), 8, async ({ v, i }) => {
+      const key = `pom:${group}:${artifact}:${v}`;
+      const hit = caches.maven.get(key);
+      if (hit !== undefined) { out[i] = [v, hit]; return; }
+      try {
+        const r = await fetchUpstream(
+          `https://repo1.maven.org/maven2/${groupPath}/${artifact}/${v}/${artifact}-${v}.pom`,
+          { method: 'HEAD', headers: { 'User-Agent': 'cgr-dashboard/1.0' } },
+        );
+        const lm = r.headers.get('last-modified');
+        const val = lm ? new Date(lm).getTime() : null;
+        caches.maven.set(key, val, TTL.mavenDates, 64);
+        out[i] = [v, val];
+      } catch {
+        out[i] = [v, null];
       }
-      const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    });
+    return sendJson(res, 200, Object.fromEntries(out.filter(Boolean)));
+  }
 
-      const total = db.prepare(`SELECT COUNT(*) AS n FROM malware ${whereSql}`).get(...args).n;
-      const lagOrder = (lag_min_s || lag_max_s)
-        ? `(julianday(blocked_at)-julianday(published_at))*86400.0 ASC`
-        : `blocked_at DESC`;
-      const rows  = db.prepare(`
-        SELECT package_name, version, scope, malid, source, blocked_at, ecosystem, reason_json, description, published_at
-        FROM malware ${whereSql}
-        ORDER BY ${lagOrder}
-        LIMIT ? OFFSET ?
-      `).all(...args, limit, offset);
-      const SENTINELS = new Set(['NOT_FOUND', 'ERROR']);
-      const out = rows.map(r => ({
-        ...r,
-        reason: JSON.parse(r.reason_json || '[]'),
-        reason_json: undefined,
-        published_at: (r.published_at && !SENTINELS.has(r.published_at)) ? r.published_at : null,
-      }));
-      return new Response(JSON.stringify({ total, rows: out, limit, offset }), { headers: { 'Content-Type': 'application/json' } });
+  // ---- Malware status (high-level membership only) ----
+
+  if (p === '/api/malware-check' && req.method === 'GET') {
+    const ecoDb = ECO_DB[url.searchParams.get('eco') || 'npm'];
+    const pkg = url.searchParams.get('package') || '';
+    if (!ecoDb) return sendBody(res, 400, 'Bad eco', 'text/plain');
+    if (!pkg) return sendJson(res, 200, { blocked: false });
+    try {
+      const { entry, stale } = await malwareLookup(ecoDb, pkg);
+      return sendJson(res, 200, { ...(malwareEntryPublic(entry) || { blocked: false }), stale });
+    } catch (err) {
+      log('warn', 'malware-check failed', { error: err.message });
+      return sendJson(res, 200, { blocked: false, degraded: true, stale: true });
     }
+  }
 
-    // Per-day findings histogram (same filter shape as /search).
-    if (url.pathname === '/api/cgr-malware/histogram') {
-      const eco    = url.searchParams.get('eco')     || '';
-      const q      = url.searchParams.get('q')       || '';
-      const ver    = url.searchParams.get('version') || '';
-      const reason = url.searchParams.get('reason')  || '';
-      const src    = url.searchParams.get('source')  || '';
-      const since  = url.searchParams.get('since')   || '';
-      const until  = url.searchParams.get('until')   || '';
-      const exact  = url.searchParams.get('exact')   === '1';
-      const where = eco ? ['ecosystem = ?'] : [];
-      const args  = eco ? [eco] : [];
-      if (q)     { where.push(exact ? 'package_name = ?' : 'package_name LIKE ?'); args.push(exact ? q : `%${q}%`); }
-      if (ver)   { where.push(exact ? 'version = ?'      : 'version LIKE ?');      args.push(exact ? ver : `%${ver}%`); }
-      if (reason){ where.push('reason_json LIKE ?');  args.push(`%${reason}%`); }
-      if (src)   { where.push('source = ?');          args.push(src); }
-      if (since) { where.push('blocked_at >= ?');     args.push(since); }
-      if (until) { where.push('blocked_at <  ?');     args.push(until); }
-      const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-      const rows = db.prepare(`
-        SELECT substr(blocked_at, 1, 10) AS day, COUNT(*) AS n
-        FROM malware ${whereSql}
-        GROUP BY day
-        ORDER BY day
-      `).all(...args);
-      return new Response(JSON.stringify(rows), { headers: { 'Content-Type': 'application/json' } });
+  // ---- Org policy + blocked packages ----
+
+  if (p === '/api/policy' && req.method === 'GET') {
+    try {
+      return sendJson(res, 200, await policyData());
+    } catch (err) {
+      log('warn', 'policy fetch failed', { error: err.message });
+      return degraded(res, err.message);
     }
+  }
 
-    // All malware entries for one package (any version, any source).
-    // Used by the npm tab to badge versions/packages flagged as malware.
-    if (url.pathname === '/api/cgr-malware/check') {
-      const pkg = url.searchParams.get('package') || '';
-      const ecoParam = url.searchParams.get('eco') || 'npm';
-      const ecoDbName = ecoParam === 'maven' ? 'Maven' : ecoParam === 'pypi' ? 'PyPI' : 'npm';
-      if (!pkg) return new Response(JSON.stringify({ rows: [] }), { headers: { 'Content-Type': 'application/json' } });
-      const rows = db.prepare(`
-        SELECT package_name, version, scope, malid, source, blocked_at, reason_json, description
-        FROM malware
-        WHERE ecosystem = ? AND package_name = ?
-      `).all(ecoDbName, pkg);
-      const out = rows.map(r => ({ ...r, reason: JSON.parse(r.reason_json || '[]'), reason_json: undefined }));
-      return new Response(JSON.stringify({ rows: out }), { headers: { 'Content-Type': 'application/json' } });
+  if (p === '/api/blocked-packages' && req.method === 'GET') {
+    try {
+      const data = await blockedPackagesData();
+      // Optional server-side narrowing; the dataset is small enough that the
+      // client usually filters locally.
+      const eco = url.searchParams.get('eco');
+      const reason = url.searchParams.get('reason');
+      const q = (url.searchParams.get('q') || '').toLowerCase();
+      let items = data.items;
+      if (eco) items = items.filter(i => i.ecosystem === eco);
+      if (reason) items = items.filter(i => i.reason === reason);
+      if (q) items = items.filter(i => i.name.toLowerCase().includes(q));
+      return sendJson(res, 200, { ...data, items });
+    } catch (err) {
+      log('warn', 'blocked-packages fetch failed', { error: err.message });
+      return degraded(res, err.message);
     }
+  }
 
-    // Bulk malware check for a list of package names (used by the Lockfile Scan
-    // tab). One request, chunked IN() queries — avoids hundreds of round-trips.
-    // Returns { results: { <package_name>: [ {version, scope, ...} ] } } keyed
-    // only for names that have at least one malware entry.
-    if (url.pathname === '/api/cgr-malware/bulk-check' && req.method === 'POST') {
-      const body = await req.json().catch(() => ({}));
-      const ecoParam = body.ecosystem || 'npm';
-      const ecoDbName = ecoParam === 'maven' ? 'Maven' : ecoParam === 'pypi' ? 'PyPI' : 'npm';
-      const names = Array.isArray(body.packages)
-        ? [...new Set(body.packages.filter(n => typeof n === 'string' && n))]
-        : [];
-      const SENTINELS = new Set(['NOT_FOUND', 'ERROR']);
-      const results = {};
-      const CHUNK = 500;
-      for (let i = 0; i < names.length; i += CHUNK) {
-        const chunk = names.slice(i, i + CHUNK);
-        const placeholders = chunk.map(() => '?').join(',');
-        const rows = db.prepare(`
-          SELECT package_name, version, scope, malid, source, blocked_at, reason_json, description, published_at
-          FROM malware
-          WHERE ecosystem = ? AND package_name IN (${placeholders})
-        `).all(ecoDbName, ...chunk);
-        for (const r of rows) {
-          (results[r.package_name] ||= []).push({
-            version: r.version,
-            scope: r.scope,
-            malid: r.malid,
-            source: r.source,
-            blocked_at: r.blocked_at,
-            reason: JSON.parse(r.reason_json || '[]'),
-            description: r.description,
-            published_at: (r.published_at && !SENTINELS.has(r.published_at)) ? r.published_at : null,
-          });
-        }
-      }
-      return new Response(JSON.stringify({ ecosystem: ecoDbName, results }), { headers: { 'Content-Type': 'application/json' } });
-    }
+  sendBody(res, 404, 'Not found', 'text/plain');
+}
 
-    // Distinct reasons (for filter facets). Individual MAL-YYYY-N advisory IDs
-    // are collapsed into a single "MAL-ID*" bucket; the row carries a
-    // `searchAs` field so the client can submit a prefix to the search endpoint.
-    if (url.pathname === '/api/cgr-malware/reasons') {
-      const eco = url.searchParams.get('eco') || '';
-      const ecoFilter = eco ? `AND m.ecosystem = ?` : '';
-      const rows = db.prepare(`
-        SELECT
-          CASE WHEN je.value GLOB 'MAL-[0-9]*-[0-9]*' THEN 'MAL-ID*' ELSE je.value END AS reason,
-          COUNT(DISTINCT m.rowid) AS n
-        FROM malware m, json_each(m.reason_json) je
-        WHERE 1=1 ${ecoFilter}
-        GROUP BY reason
-        ORDER BY reason COLLATE NOCASE
-      `).all(...(eco ? [eco] : []));
-      for (const r of rows) {
-        if (r.reason === 'MAL-ID*') r.searchAs = 'MAL-';
-      }
-      return new Response(JSON.stringify(rows), { headers: { 'Content-Type': 'application/json' } });
-    }
+// ── Server bootstrap ──────────────────────────────────────────────────────────
 
-    return new Response('Not found', { status: 404 });
-  },
+const server = http.createServer((req, res) => {
+  handle(req, res).catch(err => {
+    log('error', 'unhandled request error', { path: req.url, error: err.message });
+    if (!res.headersSent) sendJson(res, 500, { error: 'internal error' });
+    else res.destroy();
+  });
 });
 
-console.log(`Listening on http://localhost:${Number(process.env.PORT) || 3000}`);
-process.on('SIGTERM', () => process.exit(0));
-process.on('SIGINT', () => process.exit(0));
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+
+server.listen(PORT, () => {
+  log('info', 'listening', { port: PORT, org: CHAINGUARD_ORG || '(unset)', identity: CHAINGUARD_IDENTITY ? 'set' : '(unset)' });
+
+  // Warm the console-api token, resolve the org, and start the blocklist mirror.
+  consoleApiToken()
+    .then(() => orgUidp())
+    .catch(err => log('warn', 'startup auth/org warmup failed (will retry on demand)', { error: err.message }));
+  scheduleBlocklistSync();
+});
+
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log('info', 'shutting down', { signal });
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 10000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

@@ -1,8 +1,9 @@
-FROM cgr.dev/chainguard/chainctl:latest AS chainctl
+# Free Chainguard Node.js image (latest tag, distroless, runs as nonroot 65532).
+FROM cgr.dev/chainguard/node:latest
 
-FROM cgr.dev/andrewd.dev/bun:latest
-COPY --from=chainctl /usr/bin/chainctl /usr/local/bin/chainctl
 WORKDIR /app
-COPY server.js index.html ./
+COPY package.json server.js index.html ./
+
 EXPOSE 3000
-CMD ["run", "server.js"]
+# Image entrypoint is /usr/bin/node
+CMD ["server.js"]

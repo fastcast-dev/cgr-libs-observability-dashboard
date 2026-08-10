@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cgr-dashboard
+  namespace: cgr-dashboard
+  labels:
+    app: cgr-dashboard
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: cgr-dashboard
+  template:
+    metadata:
+      labels:
+        app: cgr-dashboard
+    spec:
+      serviceAccountName: cgr-dashboard
+      containers:
+        - name: dashboard
+          image: ${IMAGE}
+          ports:
+            - containerPort: 3000
+              name: http
+          env:
+            # The assumable identity UIDP created with `chainctl iam id create`.
+            - name: CHAINGUARD_IDENTITY
+              value: "${CHAINGUARD_IDENTITY}"
+            # Your Chainguard organization (name or UIDP).
+            - name: CHAINGUARD_ORG
+              value: "${CHAINGUARD_ORG}"
+            # Cap V8's heap below the container limit — Node sizes its heap from
+            # machine memory, not the cgroup, and would OOMKill instead of GC.
+            - name: NODE_OPTIONS
+              value: "--max-old-space-size=1152"
+            # Uncomment if egress goes through a corporate HTTP(S) proxy:
+            # - name: NODE_USE_ENV_PROXY
+            #   value: "1"
+            # - name: HTTPS_PROXY
+            #   value: "http://proxy.internal:3128"
+          volumeMounts:
+            - name: chainguard-token
+              mountPath: /var/run/secrets/chainguard
+              readOnly: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              # The malware mirror grows with Chainguard's dataset and the daily
+              # rebuild transiently doubles it in RAM; keep NODE_OPTIONS at ~75%.
+              memory: 1536Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+      volumes:
+        # OIDC identity token for issuer.enforce.dev. The kubelet rotates it;
+        # the server re-reads the file on every token exchange.
+        - name: chainguard-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: issuer.enforce.dev
+                  expirationSeconds: 3600
+                  path: token

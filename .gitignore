@@ -1,5 +1,6 @@
+.DS_Store
 node_modules/
-bun.lock
-package.json
-malware.db*
-data/
+*.log
+
+# Environment-specific deploy config (internal hostnames/IDs) — kept local
+deploy/staging/

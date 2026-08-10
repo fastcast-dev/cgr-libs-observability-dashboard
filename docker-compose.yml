@@ -1,27 +1,17 @@
+# Local / single-host deployment. For Kubernetes, use deploy/k8s/ instead.
+#
+# Mint the three values first (see README "Quick start"):
+#   export CHAINGUARD_ORG=<your-org>
+#   export PLATFORM_API_TOKEN=$(chainctl auth token --audience https://console-api.enforce.dev)
+#   eval "$(chainctl auth pull-token create --repository=javascript --parent=$CHAINGUARD_ORG --ttl=720h -o json \
+#     | jq -r '"export CGR_PULL_USER=\(.identity_id)\nexport CGR_PULL_TOKEN=\(.token)"')"
 services:
-  init-data:
-    image: cgr.dev/chainguard/wolfi-base:latest
-    pull_policy: always
-    user: root
-    command: ["sh", "-c", "chown 65532:65532 /data && cp -rp /host-chainctl/. /chainctl-cache/ && chown -R 65532:65532 /chainctl-cache/"]
-    volumes:
-      - ./data:/data
-      - ~/.cache/chainguard:/host-chainctl:ro
-      - chainctl-cache:/chainctl-cache
-
-  package-browser:
-    image: ghcr.io/andrewd-cg/package-browser:latest
-    pull_policy: always
-    depends_on:
-      init-data:
-        condition: service_completed_successfully
+  dashboard:
+    build: .
     ports:
       - "3000:3000"
     environment:
-      MALWARE_DB_PATH: /data/malware.db
-    volumes:
-      - ./data:/data
-      - chainctl-cache:/home/nonroot/.cache/chainguard
-
-volumes:
-  chainctl-cache:
+      CHAINGUARD_ORG: ${CHAINGUARD_ORG:?set to your Chainguard organization name}
+      PLATFORM_API_TOKEN: ${PLATFORM_API_TOKEN:?mint with: chainctl auth token --audience https://console-api.enforce.dev}
+      CGR_PULL_USER: ${CGR_PULL_USER:?pull token identity id (chainctl auth pull-token create)}
+      CGR_PULL_TOKEN: ${CGR_PULL_TOKEN:?pull token secret}
