@@ -6,6 +6,7 @@ A small, self-hosted dashboard that gives engineers visibility into [Chainguard 
 |---|---|
 | 🟢 **Available** | Served by Chainguard Libraries right now |
 | 🟡 **Cooldown · until \<date\>** | Newly published upstream — held by your org's cooldown policy, with the exact date/countdown until it becomes available |
+| 🔵 **Pending · sync in progress** | Cooldown has lapsed but the artifact hasn't appeared in Chainguard Libraries yet — typically ingestion lag, or re-publication after a reversed malware verdict |
 | 🔴 **Blocked · malware** | Blocked by Chainguard — known malware (high-level status only) |
 | ⚪ **Blocked · policy** | Blocked by your organization's own policy rules |
 
@@ -238,6 +239,7 @@ chainctl iam role-bindings create --identity="$CGR_PULL_USER" --role=libraries.j
 - **All outbound calls are made by the server**, never the browser. Allow egress (TCP 443) from the pod to: `issuer.enforce.dev`, `console-api.enforce.dev`, `libraries.cgr.dev`, `registry.npmjs.org`, `pypi.org`, `repo1.maven.org`, `search.maven.org`. `deploy/k8s/networkpolicy.yaml` includes a Cilium FQDN variant.
 - **Corporate HTTP proxy**: set `NODE_USE_ENV_PROXY=1` plus the usual `HTTPS_PROXY` / `NO_PROXY` env vars on the Deployment.
 - Responses are cached in-memory (registry metadata ~10 min, Chainguard indexes ~2 min, policy ~5 min, blocked events ~60 s), and the full malware blocklist is mirrored in-process and refreshed incrementally every 10 minutes — comfortable headroom for hundreds of engineers on a single small pod.
+- **Malware verdicts are verified live on hit**: mirror syncs only ever add entries, so a package un-flagged upstream (a reversed false positive) would otherwise read as malware until the daily full rebuild. Instead, any search that hits the mirror re-checks that one package against the live blocklist API (memoized ~60 s) and reconciles the mirror — reversals show up in near-realtime, at the cost of one extra API call per blocked-package search per minute.
 
 ## Operations: the malware mirror and multiple replicas
 
