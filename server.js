@@ -543,14 +543,12 @@ function malwareEntryPublic(entry) {
   };
 }
 
-async function malwareLookup(ecoDb, name) {
-  if (mirror.warm[ecoDb]) {
-    return { entry: mirror.data[ecoDb].get(name) || null, stale: false };
-  }
-  // Cold mirror: live exact-name query, memoized briefly.
+// Live exact-name blocklist query, memoized briefly. Serves per-name checks
+// while the mirror is cold, and verifies warm-mirror positives (below).
+async function liveMalwareEntry(ecoDb, name) {
   const memoKey = `${ecoDb}:${name}`;
   const memo = caches.liveMal.get(memoKey);
-  if (memo !== undefined) return { entry: memo, stale: true };
+  if (memo !== undefined) return memo;
   const items = await consoleApiList('/libraries/v1/malware/blocklist',
     { ecosystem: ecoDb, package_name: name }, { pageSize: 500, maxPages: 3 });
   let entry = null;
@@ -560,7 +558,30 @@ async function malwareLookup(ecoDb, name) {
     entry = m.get(name) || null;
   }
   caches.liveMal.set(memoKey, entry, TTL.liveMal);
-  return { entry, stale: true };
+  return entry;
+}
+
+async function malwareLookup(ecoDb, name) {
+  if (mirror.warm[ecoDb]) {
+    const cached = mirror.data[ecoDb].get(name) || null;
+    if (!cached) return { entry: null, stale: false };
+    // A warm hit can be stale in one direction only: delta syncs never remove
+    // entries, so un-flagged packages linger until the next full resync (up
+    // to 24h). Confirm positives against the live API and reconcile the
+    // mirror so blocked-packages' activeNow reflects the reversal too.
+    try {
+      const entry = await liveMalwareEntry(ecoDb, name);
+      if (entry) mirror.data[ecoDb].set(name, entry);
+      else mirror.data[ecoDb].delete(name);
+      return { entry, stale: false };
+    } catch (err) {
+      log('warn', 'live malware verify failed, serving mirror entry', { package: name, error: err.message });
+      return { entry: cached, stale: false };
+    }
+  }
+  // Cold mirror: live query is the only source; failures propagate to the
+  // handler, which degrades to { blocked:false, degraded:true }.
+  return { entry: await liveMalwareEntry(ecoDb, name), stale: true };
 }
 
 // ── Policy + blocked packages ─────────────────────────────────────────────────

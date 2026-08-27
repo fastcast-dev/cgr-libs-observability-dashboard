@@ -378,6 +378,7 @@
   .status-chip.cooldown        { background: #fef3c7; color: #b45309; border-color: #fde68a; }
   .status-chip.blocked-malware { background: #fee2e2; color: #b91c1c; border-color: #fecaca; }
   .status-chip.blocked-policy  { background: #e2e8f0; color: #334155; border-color: #cbd5e1; }
+  .status-chip.pending         { background: #e0f2fe; color: #0369a1; border-color: #bae6fd; }
   .status-chip.absent          { background: #f8fafc; color: #94a3b8; border-color: #e2e8f0; }
 
   /* ── Blocked & Cooldown tab ── */
@@ -701,10 +702,14 @@ function malwareBadgeHtml(m) {
 }
 
 // Per-version status. Row needs: version, published (ISO or ms), inCgr, malware.
-const STATUS_RANK = { available: 4, cooldown: 3, 'blocked-policy': 2, 'blocked-malware': 1, absent: 0 };
+const STATUS_RANK = { available: 4, pending: 3.5, cooldown: 3, 'blocked-policy': 2, 'blocked-malware': 1, absent: 0 };
 function statusRank(st) { return STATUS_RANK[st?.key] ?? 0; }
 
-function versionStatus(eco, name, row) {
+// How long after a lapsed cooldown a missing version reads as "syncing" rather
+// than plain absent (covers re-ingestion after reversed malware verdicts).
+const PENDING_SYNC_WINDOW_MS = 14 * 86400000;
+
+function versionStatus(eco, name, row, ctx) {
   const pol = policyFor(eco);
   const allow = allowEntryFor(eco, name, row.version);
   if (row.malware && !allow?.bypassMalware) {
@@ -731,6 +736,14 @@ function versionStatus(eco, name, row) {
     lines.push(`Available: ${fmtDateShort(until)} (${fmtCountdown(until - Date.now())})`);
     if (row.unblocksAt) lines.push('Confirmed by a blocked pull from your organization.');
     return { key: 'cooldown', label: `Cooldown · until ${fmtDateShort(until)}`, until, tip: lines.join('\n') };
+  }
+  // Cooldown lapsed recently but the artifact still isn't in the registry —
+  // typically re-ingestion after a reversed malware verdict, or normal sync
+  // lag. Only claimed when other versions of the package ARE in Chainguard;
+  // a package that isn't mirrored at all stays plain "—".
+  if (until && ctx?.pkgInCgr && Date.now() - until < PENDING_SYNC_WINDOW_MS) {
+    return { key: 'pending', label: 'Pending · sync in progress',
+      tip: `Cooldown ended ${fmtDateShort(until)} but this version hasn't appeared in Chainguard Libraries yet.\nRecently un-blocked or re-ingested versions can take time to publish.` };
   }
   return { key: 'absent', label: '—', tip: '' };
 }
@@ -1004,6 +1017,8 @@ async function npmLookup(pkg) {
   // registry returns mangled tarball URLs (with `//` and a slash-in-filename)
   // when the request path has a trailing slash, even though it 200s.
   pkg = pkg.trim().replace(/\/+$/, '');
+  // Scoped name typed without the @ (scope/name) — add it rather than 400.
+  if (pkg.includes('/') && !pkg.startsWith('@')) pkg = '@' + pkg;
   const npmUrl = `/api/npm-meta/${encodeURIComponent(pkg)}`;
   const cgrUrl = `/api/cgr/${encodeURIComponent(pkg)}`;
   const malUrl = `/api/malware-check?eco=npm&package=${encodeURIComponent(pkg)}`;
@@ -1082,10 +1097,9 @@ function npmRenderBanners(npmError, cgrError, pkg) {
 function npmRenderTable(data) {
   const { name, latest, rows: allRows } = data;
   const el = document.getElementById('npm-results');
-  for (const row of allRows) {
-    row.inCgr = !!row.cgrTarball;
-    row._status = versionStatus('npm', name, row);
-  }
+  for (const row of allRows) row.inCgr = !!row.cgrTarball;
+  const ctx = { pkgInCgr: allRows.some(r => r.inCgr) };
+  for (const row of allRows) row._status = versionStatus('npm', name, row, ctx);
   const rows = applySort('npm', npmApplyFilters(allRows));
 
   if (allRows.length === 0) {
@@ -1319,7 +1333,8 @@ function mavenRenderBanners(data) {
 function mavenRenderTable(data) {
   const { name, group, artifact, latest, rows: allRows } = data;
   const el = document.getElementById('maven-results');
-  for (const row of allRows) row._status = versionStatus('maven', `${group}/${artifact}`, row);
+  const mvnCtx = { pkgInCgr: allRows.some(r => r.inCgr) };
+  for (const row of allRows) row._status = versionStatus('maven', `${group}/${artifact}`, row, mvnCtx);
   const rows = applySort('maven', mavenApplyFilters(allRows));
 
   if (allRows.length === 0) {
@@ -1804,10 +1819,9 @@ function pypiRenderTable(data) {
   const { name, latest, rows: allRows } = data;
   const el = document.getElementById('pypi-results');
   const hasCgrWheel = r => (r.cgrPlatforms?.wheelCount || 0) > 0;
-  for (const row of allRows) {
-    row.inCgr = hasCgrWheel(row);
-    row._status = versionStatus('pypi', name, row);
-  }
+  for (const row of allRows) row.inCgr = hasCgrWheel(row);
+  const pyCtx = { pkgInCgr: allRows.some(r => r.inCgr) };
+  for (const row of allRows) row._status = versionStatus('pypi', name, row, pyCtx);
   const rows = applySort('pypi', pypiApplyFilters(allRows));
 
   if (allRows.length === 0) {
