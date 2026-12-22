@@ -16,16 +16,16 @@ jobs:
       packages: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: chainguard-actions/actions-checkout@38b1e9e42ac1a7964ae3a8252439b6ee861161cf # v4.4.0
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: chainguard-actions/docker-setup-qemu-action@93beaf39dafe3662779d77874be5e60f4b7250c1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: chainguard-actions/docker-setup-buildx-action@dcce00ea3deb2f2485af08ee06542c07d53800d3 # v3.12.0
 
       - name: Log in to ghcr.io
-        uses: docker/login-action@v3
+        uses: chainguard-actions/docker-login-action@aefdd94d7a26b90dba6146f32d376ef273113621 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -33,7 +33,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: chainguard-actions/docker-metadata-action@f00cce7d85a292451bbab8346cddfdfb3a7b0ea4 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
           tags: |
@@ -41,7 +41,7 @@ jobs:
             type=raw,value=latest
 
       - name: Build amd64 image for smoke test
-        uses: docker/build-push-action@v6
+        uses: chainguard-actions/docker-build-push-action@7a9792a1d0d1c43df643ef18b1f3a4a495833b23 # v7.4.0
         with:
           context: .
           load: true
@@ -60,7 +60,7 @@ jobs:
           docker rm -f smoke
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: chainguard-actions/docker-build-push-action@7a9792a1d0d1c43df643ef18b1f3a4a495833b23 # v7.4.0
         with:
           context: .
           push: true
